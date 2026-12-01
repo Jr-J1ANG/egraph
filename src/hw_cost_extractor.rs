@@ -1,13 +1,23 @@
-//! Global Level-Indexed Hardware-Cost DAG Extraction with an MD Upper Bound.
+//! Global Level-Indexed Hardware-Cost DAG Extraction with Exact Topological Depth.
 //!
-//! Fast MIP formulation for HiGHS:
+//! Enforces true topological multiplicative depth on every selected e-node:
+//!   - Leaf (input/const):       depth[owner] = 0
+//!   - Non-Mul (Add/Neg/Output): depth[owner] = max_{c in children} depth[c]
+//!   - Mul (a * b):              depth[owner] = max(depth[a], depth[b]) + 1
+//!
+//! This prevents the MIP solver from artificially inflating node depths ("虚报深度")
+//! to claim unearned deep-level cost discounts without changing circuit topology.
+//!
+//! Solver performance optimizations for HiGHS:
 //! 1. Tight per-class depth upper bounds `max_depth_ub[c]` (reverse pass from root <= D),
 //!    restricting `y[n, d]` binary variables strictly to `node_min_depth..=max_depth_ub[owner]`.
-//! 2. Single-node e-class variable sharing: e-classes with only 1 candidate e-node reuse
-//!    `used[c]` directly as `selected[n]`, cutting binary variables and constraints in half.
-//! 3. Tarjan SCC decomposition: `rank` big-M acyclicity variables/constraints are generated
-//!    ONLY for e-classes inside non-trivial strongly connected components (cycles).
-//! 4. Practical per-solve time limit (`5.0s`) so pathological local symmetry never stalls a sweep.
+//! 2. Symmetry & dominance elimination on `max(depth[a], depth[b])`:
+//!    - Unary nodes and `x * x` / `x + x` self-operations add ZERO extra binary variables.
+//!    - Children whose depth interval is strictly dominated (`lb[c1] >= ub[c2]`) are pruned
+//!      before creating selector binaries.
+//! 3. Single-node e-class variable sharing (`selected[n] == used[c]`).
+//! 4. Tarjan SCC decomposition: `rank` big-M acyclicity constraints are generated ONLY
+//!    for e-classes inside non-trivial strongly connected components (cycles).
 
 use crate::egraph_builder::SaturatedEGraph;
 use crate::lang::FheLang;
@@ -68,7 +78,7 @@ impl<'a> HardwareCostExtractor<'a> {
         &self,
         md_limit: usize,
         level_mul_costs: &[f64],
-        modswitch_cost: f64,
+        _modswitch_cost: f64,
     ) -> Result<HardwareExtractionOutput, String> {
         if md_limit > 0 && level_mul_costs.len() < md_limit {
             return Err(format!(
@@ -117,7 +127,6 @@ impl<'a> HardwareCostExtractor<'a> {
             md_limit,
         );
 
-        // First pass: filter valid candidate e-nodes per e-class before creating MIP variables.
         #[derive(Clone)]
         struct FilteredCand {
             node: FheLang,
@@ -194,7 +203,6 @@ impl<'a> HardwareCostExtractor<'a> {
             let owner_ub = max_depth_ub[owner].min(md_limit);
             let single_cand = cands.len() == 1;
             for cand in cands {
-                // If an e-class has only 1 candidate e-node, reuse `used[owner]` directly!
                 let selected = if single_cand {
                     used[owner]
                 } else {
@@ -222,6 +230,60 @@ impl<'a> HardwareCostExtractor<'a> {
             }
         }
 
+        // Pre-allocate exact-depth selector binaries ONLY for records with >= 2 non-dominated distinct children.
+        enum ExactDepthRule {
+            Leaf,
+            SingleChild(usize),
+            BinaryMax { c0: usize, c1: usize, z: Variable },
+            MultiMax { items: Vec<(usize, Variable)> },
+        }
+
+        let mut exact_depth_rules: Vec<ExactDepthRule> = Vec::with_capacity(records.len());
+        for record in &records {
+            let mut uniq: Vec<usize> = Vec::with_capacity(record.children.len());
+            for &c in &record.children {
+                if !uniq.contains(&c) {
+                    uniq.push(c);
+                }
+            }
+            // Drop any child whose depth upper bound is <= another child's depth lower bound.
+            let non_dominated: Vec<usize> = uniq
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let c_ub = max_depth_ub[c].min(md_limit);
+                    !uniq.iter().any(|&other| {
+                        other != c && min_depth_lb[other].unwrap_or(0) >= c_ub
+                    })
+                })
+                .collect();
+            let active = if non_dominated.is_empty() {
+                uniq
+            } else {
+                non_dominated
+            };
+
+            match active.len() {
+                0 => exact_depth_rules.push(ExactDepthRule::Leaf),
+                1 => exact_depth_rules.push(ExactDepthRule::SingleChild(active[0])),
+                2 => {
+                    let z = variables.add(variable().binary());
+                    exact_depth_rules.push(ExactDepthRule::BinaryMax {
+                        c0: active[0],
+                        c1: active[1],
+                        z,
+                    });
+                }
+                _ => {
+                    let items = active
+                        .into_iter()
+                        .map(|c| (c, variables.add(variable().binary())))
+                        .collect();
+                    exact_depth_rules.push(ExactDepthRule::MultiMax { items });
+                }
+            }
+        }
+
         // Identify cyclic SCCs so rank variables/constraints are added ONLY where cycles exist.
         let scc_id = compute_cyclic_sccs(class_count, &records);
         let mut rank: Vec<Option<Variable>> = vec![None; class_count];
@@ -246,7 +308,7 @@ impl<'a> HardwareCostExtractor<'a> {
             }
         }
 
-        // Objective: sum_{n in Mul} sum_{d} W[d - 1] * y[n, d] (+ optional modswitch cost).
+        // Objective: sum_{n in Mul} sum_{d} W[d - 1] * y[n, d]
         let mut objective = Expression::from(0.0);
         for record in &records {
             if record.is_mul {
@@ -257,26 +319,12 @@ impl<'a> HardwareCostExtractor<'a> {
             }
         }
 
-        let mut ms_edge_vars: Vec<(usize, usize, Variable)> = Vec::new();
-        if modswitch_cost > 0.0 {
-            for (rec_idx, record) in records.iter().enumerate() {
-                if record.owner == root_index || record.children.is_empty() {
-                    continue;
-                }
-                for &child in &record.children {
-                    let ms_var = variables.add(variable().min(0.0).max(md_limit as f64));
-                    objective += modswitch_cost * ms_var;
-                    ms_edge_vars.push((rec_idx, child, ms_var));
-                }
-            }
-        }
-
         let mut model = variables.minimise(objective).using(highs);
 
         // 1. Root must be used.
         model = model.with((used[root_index] - 1.0).eq(0.0));
 
-        // 2. Every used e-class selects exactly one e-node (skip trivial 1-node classes where selected == used).
+        // 2. Every used e-class selects exactly one e-node.
         for (class, record_indices) in nodes_by_class.iter().enumerate() {
             if record_indices.len() == 1 {
                 continue;
@@ -341,10 +389,11 @@ impl<'a> HardwareCostExtractor<'a> {
             );
         }
 
-        // 6. Acyclicity (only within same cyclic SCC) and multiplicative depth constraints.
-        for record in &records {
+        // 6. Acyclicity (within cyclic SCCs) + Lower-bound & Exact-Upper-bound topological depth.
+        for (rec_idx, record) in records.iter().enumerate() {
             let increment = if record.is_mul { 1.0 } else { 0.0 };
             let owner_scc = scc_id[record.owner];
+            let owner_ub = max_depth_ub[record.owner].min(md_limit) as f64;
 
             if record.min_depth != 0 {
                 model = model.with(
@@ -352,6 +401,7 @@ impl<'a> HardwareCostExtractor<'a> {
                 );
             }
 
+            // Lower bound: depth[owner] >= depth[child] + increment when selected.
             for &child in &record.children {
                 if let (Some(sid_o), Some(sid_c)) = (owner_scc, scc_id[child]) {
                     if sid_o == sid_c {
@@ -369,16 +419,49 @@ impl<'a> HardwareCostExtractor<'a> {
                     depth[child] - depth[record.owner] + depth_big_m * record.selected;
                 model = model.with(md_constraint.leq(depth_big_m - increment));
             }
-        }
 
-        // 7. Optional Eager ModSwitch level-drop constraints.
-        let big_d = md_limit as f64;
-        for (rec_idx, child, ms_var) in ms_edge_vars {
-            let record = &records[rec_idx];
-            let increment = if record.is_mul { 1.0 } else { 0.0 };
-            let expr = ms_var - (depth[record.owner] - increment - depth[child])
-                + big_d * (1.0 - record.selected);
-            model = model.with(expr.geq(0.0));
+            // Upper bound: depth[owner] <= max_{child} depth[child] + increment when selected.
+            match &exact_depth_rules[rec_idx] {
+                ExactDepthRule::Leaf => {
+                    if owner_ub > 0.0 {
+                        model = model.with(
+                            (depth[record.owner] + owner_ub * record.selected).leq(owner_ub),
+                        );
+                    }
+                }
+                &ExactDepthRule::SingleChild(c) => {
+                    // depth[owner] - depth[c] <= increment + owner_ub * (1 - selected)
+                    let expr = depth[record.owner] - depth[c] + owner_ub * record.selected;
+                    model = model.with(expr.leq(increment + owner_ub));
+                }
+                &ExactDepthRule::BinaryMax { c0, c1, z } => {
+                    // Tie selector z to selected so unused records don't branch.
+                    model = model.with((z - record.selected).leq(0.0));
+
+                    // When selected=1, z=0 => depth[owner] <= depth[c0] + increment
+                    let expr0 = depth[record.owner] - depth[c0]
+                        + owner_ub * record.selected
+                        - owner_ub * z;
+                    model = model.with(expr0.leq(increment + owner_ub));
+
+                    // When selected=1, z=1 => depth[owner] <= depth[c1] + increment
+                    let expr1 = depth[record.owner] - depth[c1]
+                        + owner_ub * record.selected
+                        + owner_ub * z;
+                    model = model.with(expr1.leq(increment + 2.0 * owner_ub));
+                }
+                ExactDepthRule::MultiMax { items } => {
+                    let mut z_sum = Expression::from(0.0);
+                    for &(c, z_var) in items {
+                        z_sum += z_var;
+                        let expr = depth[record.owner] - depth[c]
+                            + owner_ub * record.selected
+                            + owner_ub * z_var;
+                        model = model.with(expr.leq(increment + 2.0 * owner_ub));
+                    }
+                    model = model.with((z_sum - record.selected).eq(0.0));
+                }
+            }
         }
 
         let solution = model
