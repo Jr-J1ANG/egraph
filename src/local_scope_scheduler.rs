@@ -1,4 +1,4 @@
-//! Guided Local Scope Selection & Multi-Pass Driver for MD + Hardware-Cost Optimization.
+//! Guided Local Scope Selection & Dirty-Neighborhood Multi-Pass Driver.
 
 use crate::lang::FheLang;
 use egg::{EGraph, Id, Language};
@@ -6,9 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeMode {
-    /// Phase 1: Focus on critical-path (slack == 0) multiplications to reduce global MD.
     ReduceMd,
-    /// Phase 2: Focus on highest hardware-cost (lowest level / most limbs) multiplications.
     ReduceHardwareCost,
 }
 
@@ -310,18 +308,42 @@ pub fn choose_guided_scope(
     scope
 }
 
-/// Smart candidate seed pool per Epoch:
-/// - `ReduceMd`: only critical-path (`slack == 0`) arithmetic e-classes (skips off-critical-path
-///   adder trees, cutting Phase 1 rounds by ~5x).
-/// - `ReduceHardwareCost`: only `Mul` e-classes and `Add`/`Neg` e-classes whose children include
-///   a `Mul` (enabling `a*c + b*c -> (a+b)*c` factoring while skipping pure output adder trees).
+/// Candidate seed pool for an Epoch.
+/// If `restrict_to` is `Some(dirty_set)` (used in Epoch >= 2), only candidates inside
+/// the 1-hop neighborhood of regions modified in the previous Epoch are re-scanned,
+/// avoiding redundant re-scans of untouched DAG regions.
 pub fn refill_unparticipated_guided(
     egraph: &EGraph<FheLang, ()>,
     root: Id,
     mode: ScopeMode,
     metrics: &DagMetrics,
+    restrict_to: Option<&HashSet<Id>>,
 ) -> Vec<Id> {
     let root = egraph.find(root);
+
+    let expanded_dirty: Option<HashSet<Id>> = restrict_to.map(|dirty| {
+        let mut set = HashSet::new();
+        for &d in dirty {
+            let c = egraph.find(d);
+            if c == root {
+                continue;
+            }
+            set.insert(c);
+            if let Some(node) = egraph[c].nodes.first() {
+                for &ch in node.children() {
+                    set.insert(egraph.find(ch));
+                }
+            }
+            for &p_enode in egraph[c].parents() {
+                let p = egraph.find(p_enode);
+                if p != root {
+                    set.insert(p);
+                }
+            }
+        }
+        set
+    });
+
     let mut list: Vec<Id> = egraph
         .classes()
         .map(|c| egraph.find(c.id))
@@ -329,11 +351,15 @@ pub fn refill_unparticipated_guided(
             if id == root {
                 return false;
             }
+            if let Some(ref allowed) = expanded_dirty {
+                if !allowed.contains(&id) {
+                    return false;
+                }
+            }
             let Some(node) = egraph[id].nodes.first() else {
                 return false;
             };
             if node.children().is_empty() {
-                // Skip leaves (constants / inputs) as direct seeds; they are pulled in as children.
                 return false;
             }
             match mode {
@@ -342,7 +368,6 @@ pub fn refill_unparticipated_guided(
                     if matches!(node, FheLang::Mul(_)) {
                         return true;
                     }
-                    // Include Add/Neg only if at least one child is a Mul (factoring candidate).
                     node.children()
                         .iter()
                         .any(|&c| *metrics.is_mul.get(&egraph.find(c)).unwrap_or(&false))
