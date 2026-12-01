@@ -118,6 +118,7 @@ impl<'a> HardwareCostExtractor<'a> {
         );
 
         // First pass: filter valid candidate e-nodes per e-class before creating MIP variables.
+        #[derive(Clone)]
         struct FilteredCand {
             node: FheLang,
             children: Vec<usize>,
