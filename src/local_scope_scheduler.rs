@@ -16,6 +16,7 @@ pub struct DagMetrics {
     pub alap: HashMap<Id, usize>,
     pub slack: HashMap<Id, usize>,
     pub is_mul: HashMap<Id, bool>,
+    /// True topological hardware cost of each e-class: Mul gets W[asap - 1], others 0.0.
     pub hw_cost: HashMap<Id, f64>,
     pub global_md: usize,
 }
@@ -97,8 +98,10 @@ pub fn analyze_pruned_dag(
         let l = alap[&id];
         slack.insert(id, l.saturating_sub(a));
 
-        if *is_mul.get(&id).unwrap_or(&false) && l > 0 {
-            let input_level = l - 1;
+        // Exact topological depth: output depth of `id` is `a = asap[id]`,
+        // so for a Mul node (a >= 1), its input level is `a - 1`.
+        if *is_mul.get(&id).unwrap_or(&false) && a > 0 {
+            let input_level = a - 1;
             let cost = level_mul_costs
                 .get(input_level)
                 .copied()
@@ -308,10 +311,6 @@ pub fn choose_guided_scope(
     scope
 }
 
-/// Candidate seed pool for an Epoch.
-/// If `restrict_to` is `Some(dirty_set)` (used in Epoch >= 2), only candidates inside
-/// the 1-hop neighborhood of regions modified in the previous Epoch are re-scanned,
-/// avoiding redundant re-scans of untouched DAG regions.
 pub fn refill_unparticipated_guided(
     egraph: &EGraph<FheLang, ()>,
     root: Id,
