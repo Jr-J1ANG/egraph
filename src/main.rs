@@ -1,10 +1,15 @@
-use egg::{EGraph, Id, Language};
-use std::collections::{HashMap, HashSet};
+use egg::{EGraph, Id, Language, RecExpr};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 
 use egraph_builder::{saturate_egraph_local, InputKind, SaturatedEGraph};
-use optimizer::{extract_global_mc_prune, extract_md_prune};
+use hw_cost_extractor::HardwareCostExtractor;
+use local_scope_scheduler::{
+    analyze_pruned_dag, choose_guided_scope, refill_unparticipated, seal_n16384_demo_costs,
+    ScopeMode,
+};
+use optimizer::extract_md_prune;
 
 mod cost;
 mod dag;
@@ -12,7 +17,9 @@ mod dag_parser;
 mod egraph_builder;
 mod evaluator;
 mod expr_parser;
+mod hw_cost_extractor;
 mod lang;
+mod local_scope_scheduler;
 mod md_mc_extractor;
 mod optimizer;
 mod print;
@@ -20,185 +27,53 @@ mod rules;
 
 // dag.txt is read from the current working directory.
 const INPUT_DAG_PATH: &str = "dag.txt";
+/// Maximum multi-pass epochs for Phase 1 (MD reduction) and Phase 2 (HW cost).
+const MAX_EPOCHS_MD: usize = 3;
+const MAX_EPOCHS_HW: usize = 5;
+/// Optional per-level-drop cost for Eager ModSwitch (0.0 = pure Mul+Relin cost).
+const MODSWITCH_COST: f64 = 0.0;
 
-fn write_dag_text(path: &str, dag: &dag::Dag) -> io::Result<()> {
+/// Serialize a RecExpr<FheLang> to the benchmark `n{i} = ... / outputs = ...` format.
+fn write_recexpr_dag_text(path: &str, expr: &RecExpr<lang::FheLang>) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
-    for (id, node) in dag.nodes().iter().enumerate() {
-        use dag::DagKey;
-        match node {
-            DagKey::Num(n) => writeln!(file, "n{id} = {n}")?,
-            DagKey::Symbol(s) => writeln!(file, "n{id} = {s}")?,
-            DagKey::Add(a, b) => writeln!(file, "n{id} = n{a} + n{b}")?,
-            DagKey::Mul(a, b) => writeln!(file, "n{id} = n{a} * n{b}")?,
-            DagKey::Neg(a) => writeln!(file, "n{id} = - n{a}")?,
+    let nodes = expr.as_ref();
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let last_idx = nodes.len() - 1;
+    for (id, node) in nodes.iter().enumerate() {
+        let op = node.to_string();
+        let children = node.children();
+        if id == last_idx && op.eq_ignore_ascii_case("outputs") {
+            let outs = children
+                .iter()
+                .map(|c| format!("n{}", usize::from(*c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(file, "outputs = {outs}")?;
+            return Ok(());
+        }
+        match children.len() {
+            0 => writeln!(file, "n{id} = {op}")?,
+            1 => writeln!(file, "n{id} = {op} n{}", usize::from(children[0]))?,
+            2 => writeln!(
+                file,
+                "n{id} = n{} {op} n{}",
+                usize::from(children[0]),
+                usize::from(children[1])
+            )?,
+            _ => {
+                let args = children
+                    .iter()
+                    .map(|c| format!("n{}", usize::from(*c)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(file, "n{id} = {op}({args})")?;
+            }
         }
     }
-    // The DAG IR may carry one or multiple roots. This benchmark uses one,
-    // but serialize all roots if the IR exposes the multi-output interface.
-    let outputs = dag.roots()
-        .iter()
-        .map(|root| format!("n{root}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    writeln!(file, "outputs = {outputs}")?;
+    writeln!(file, "outputs = n{last_idx}")?;
     Ok(())
-}
-
-/// Find one parent e-class and the particular parent enode that references `child`.
-/// Parent IDs are enode IDs; `egraph.find(parent_enode_id)` gives their current e-class.
-fn find_parent_enode(
-    egraph: &EGraph<lang::FheLang, ()>,
-    child: Id,
-    root: Id,
-) -> Option<(Id, Id)> {
-    let child = egraph.find(child);
-    let root = egraph.find(root);
-
-    for parent_enode_id in egraph[child].parents() {
-        let parent_class = egraph.find(parent_enode_id);
-        if parent_class == root {
-            continue;
-        }
-
-        let Some(parent_enode) = egraph.nodes().get(usize::from(parent_enode_id)) else {
-            continue;
-        };
-        if parent_enode
-            .children()
-            .iter()
-            .any(|&id| egraph.find(id) == child)
-        {
-            return Some((parent_class, parent_enode_id));
-        }
-    }
-
-    None
-}
-
-/// Collect a subtree down to `depth` edges. `enode_id` pins the exact enode
-/// used by the selected parent chain; otherwise the first enode in the e-class
-/// is used to continue through the neighboring branch.
-///
-/// `forced_child_enode` ensures that the selected parent of the seed is used
-/// when descending from the selected grandparent, preserving the chosen path.
-fn collect_subtree(
-    egraph: &EGraph<lang::FheLang, ()>,
-    class_id: Id,
-    enode_id: Option<Id>,
-    depth: usize,
-    root: Id,
-    forced_child_enode: Option<(Id, Id)>,
-    scope: &mut Vec<Id>,
-    seen: &mut HashSet<Id>,
-    expanded_depth: &mut HashMap<Id, usize>,
-) {
-    let class_id = egraph.find(class_id);
-    let root = egraph.find(root);
-    if class_id == root {
-        return;
-    }
-
-    seen.insert(class_id);
-    if expanded_depth
-        .get(&class_id)
-        .is_some_and(|&previous_depth| previous_depth >= depth)
-    {
-        return;
-    }
-    expanded_depth.insert(class_id, depth);
-
-    let node = if let Some(id) = enode_id {
-        egraph.nodes().get(usize::from(id))
-    } else {
-        egraph[class_id].nodes.first()
-    };
-    let Some(node) = node else {
-        return;
-    };
-
-    if !scope.contains(&class_id) {
-        scope.push(class_id);
-    }
-    if depth == 0 {
-        return;
-    }
-
-    for &child_id in node.children() {
-        let child = egraph.find(child_id);
-        if child == root {
-            continue;
-        }
-        let child_enode_id = forced_child_enode
-            .filter(|(forced_class, _)| egraph.find(*forced_class) == child)
-            .map(|(_, forced_enode)| forced_enode);
-        collect_subtree(
-            egraph,
-            child,
-            child_enode_id,
-            depth - 1,
-            root,
-            None,
-            scope,
-            seen,
-            expanded_depth,
-        );
-    }
-}
-
-/// Choose one unparticipated seed, then find a parent and grandparent.
-/// The local scope is the grandparent-rooted binary neighborhood through two
-/// child edges (at most seven e-classes for a tree with binary enodes).
-/// If the seed has no valid parent/grandparent, use the highest available node
-/// on that chain as the neighborhood root.
-fn choose_scope(
-    egraph: &EGraph<lang::FheLang, ()>,
-    unparticipated: &[Id],
-    root: Id,
-) -> Vec<Id> {
-    let root = egraph.find(root);
-    let Some(seed) = unparticipated
-        .iter()
-        .map(|&id| egraph.find(id))
-        .find(|&id| id != root)
-    else {
-        return Vec::new();
-    };
-
-    let (scope_root, scope_root_enode, forced_child_enode) =
-        match find_parent_enode(egraph, seed, root) {
-            Some((parent, parent_enode)) => match find_parent_enode(egraph, parent, root) {
-                Some((grandparent, grandparent_enode)) => (
-                    grandparent,
-                    Some(grandparent_enode),
-                    Some((parent, parent_enode)),
-                ),
-                None => (parent, Some(parent_enode), None),
-            },
-            None => (seed, None, None),
-        };
-
-    let mut scope = Vec::new();
-    let mut seen = HashSet::new();
-    let mut expanded_depth = HashMap::new();
-    collect_subtree(
-        egraph,
-        scope_root,
-        scope_root_enode,
-        2,
-        root,
-        forced_child_enode,
-        &mut scope,
-        &mut seen,
-        &mut expanded_depth,
-    );
-
-    // The selected chain guarantees the seed is in the subtree in normal DAG
-    // cases; retain it explicitly for unusual e-graph sharing/representatives.
-    if seed != root && seen.insert(seed) {
-        scope.push(seed);
-    }
-    scope.sort_unstable();
-    scope
 }
 
 fn wrap_pruned_egraph(
@@ -220,244 +95,256 @@ fn wrap_pruned_egraph(
     }
 }
 
-/// Count multiplication e-classes reachable from the selected root.
-/// This is intended for a pruned EGraph, where each reachable e-class
-/// represents the selected implementation and sharing is counted once.
-fn count_pruned_mc(egraph: &EGraph<lang::FheLang, ()>, root: Id) -> usize {
-    let mut stack = vec![egraph.find(root)];
-    let mut seen = HashSet::new();
-    let mut mc = 0usize;
+/// Self-contained prune mirroring `egg_local/src/prune.rs` semantics,
+/// accepting `selected_nodes: &HashMap<Id, FheLang>` directly from `HardwareCostExtractor`.
+fn prune_from_selected_nodes(
+    saturated: &EGraph<lang::FheLang, ()>,
+    root: Id,
+    selected_nodes: &HashMap<Id, lang::FheLang>,
+    local_scope: &[Id],
+    unparticipated: &[Id],
+) -> (EGraph<lang::FheLang, ()>, Id, Vec<Id>) {
+    let local_canonical: HashSet<Id> = local_scope.iter().map(|&id| saturated.find(id)).collect();
+    let mut old_to_new: HashMap<Id, Id> = HashMap::new();
+    let mut pruned = EGraph::<lang::FheLang, ()>::default();
 
-    while let Some(id) = stack.pop() {
-        let id = egraph.find(id);
-        if !seen.insert(id) {
+    fn rebuild_selected(
+        old_id: Id,
+        saturated: &EGraph<lang::FheLang, ()>,
+        selected_nodes: &HashMap<Id, lang::FheLang>,
+        pruned: &mut EGraph<lang::FheLang, ()>,
+        old_to_new: &mut HashMap<Id, Id>,
+    ) -> Id {
+        let canonical = saturated.find(old_id);
+        if let Some(&new_id) = old_to_new.get(&canonical) {
+            return new_id;
+        }
+        let mut node = selected_nodes
+            .get(&canonical)
+            .unwrap_or_else(|| panic!("selected DAG is missing eclass {canonical}"))
+            .clone();
+        node.update_children(|child| {
+            rebuild_selected(child, saturated, selected_nodes, pruned, old_to_new)
+        });
+        let new_id = pruned.add(node);
+        old_to_new.insert(canonical, new_id);
+        new_id
+    }
+
+    let old_root = saturated.find(root);
+    let new_root =
+        rebuild_selected(old_root, saturated, selected_nodes, &mut pruned, &mut old_to_new);
+    pruned.rebuild();
+    let rebuilt_root = pruned.find(new_root);
+
+    let mut new_unparticipated = Vec::new();
+    let mut seen = HashSet::new();
+    for &old_id in unparticipated {
+        let canonical = saturated.find(old_id);
+        if local_canonical.contains(&canonical) {
             continue;
         }
-
-        let class = &egraph[id];
-        let Some(node) = class.nodes.first() else {
+        let Some(&new_id) = old_to_new.get(&canonical) else {
             continue;
         };
-
-        if matches!(node, lang::FheLang::Mul(_)) {
-            mc += 1;
+        let new_id = pruned.find(new_id);
+        if seen.insert(new_id) {
+            new_unparticipated.push(new_id);
         }
-        stack.extend(node.children().iter().copied());
     }
+    new_unparticipated.sort_unstable();
 
-    mc
+    (pruned, rebuilt_root, new_unparticipated)
 }
 
-/// Build a fresh raw EGraph and initialize the first local scope from its
-/// actual canonical e-class IDs. The virtual Outputs root is deliberately
-/// excluded from the set of arithmetic/input classes to be processed.
-fn build_initial_local_state(
-    parsed: &dag_parser::ProgramDag,
-) -> Result<
-    (
-        egraph_builder::SaturatedEGraph,
-        Vec<Id>,
-        Vec<Id>,
-        egraph_builder::SaturatedEGraph,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let (raw_egraph, raw_root) = parsed
-        .to_egraph()
-        .map_err(|e| io::Error::other(format!("Failed to build raw EGraph: {e}")))?;
-    let root = raw_egraph.find(raw_root);
+/// Phase 1: Critical-Path-Guided Local MD Reduction with Multi-Pass Epochs.
+///
+/// Records a checkpoint `(EGraph, root)` the first time each global MD `d` is reached,
+/// so Phase 2 can start every `md_limit = D` sweep from a compact, already-feasible DAG.
+fn run_phase1_md_checkpoints(
+    raw_egraph: EGraph<lang::FheLang, ()>,
+    raw_root: Id,
+    node_count: usize,
+    output_count: usize,
+) -> BTreeMap<usize, (EGraph<lang::FheLang, ()>, Id)> {
+    println!("\n========== Phase 1: Critical-Path-Guided MD Reduction ==========");
+    let mut current_egraph = raw_egraph;
+    let mut current_root = current_egraph.find(raw_root);
 
-    let mut unparticipated: Vec<Id> = raw_egraph
-        .classes()
-        .map(|eclass| raw_egraph.find(eclass.id))
-        .filter(|&id| id != root)
-        .collect();
-    unparticipated.sort_unstable();
-    unparticipated.dedup();
-
-    // Keep an untouched raw graph as the accepted state to roll back to if
-    // the first MC extraction is worse than the baseline.
-    let raw_state = wrap_pruned_egraph(
-        raw_egraph.clone(),
-        root,
-        parsed.node_count(),
-        parsed.output_count(),
+    let init_metrics = analyze_pruned_dag(&current_egraph, current_root, None, &[]);
+    let mut best_md = init_metrics.global_md;
+    let mut checkpoints: BTreeMap<usize, (EGraph<lang::FheLang, ()>, Id)> = BTreeMap::new();
+    checkpoints.insert(best_md, (current_egraph.clone(), current_root));
+    println!(
+        "[Phase 1] Initial MD = {best_md}, eclasses = {}",
+        current_egraph.number_of_classes()
     );
 
-    let current_scope = choose_scope(&raw_egraph, &unparticipated, root);
-    let egraph = saturate_egraph_local(raw_egraph, current_scope.clone());
-    let saturated = wrap_pruned_egraph(
-        egraph,
-        root,
-        parsed.node_count(),
-        parsed.output_count(),
-    );
+    for epoch in 1..=MAX_EPOCHS_MD {
+        let epoch_start_md = best_md;
+        let mut unparticipated = refill_unparticipated(&current_egraph, current_root);
+        let mut round = 1usize;
 
-    Ok((saturated, current_scope, unparticipated, raw_state))
-}
-
-fn run_md(parsed: &dag_parser::ProgramDag) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n========== Local MD optimization ==========");
-    let (mut saturated, mut current_scope, mut unparticipated, _raw_state) =
-        build_initial_local_state(parsed)?;
-    let node_count = parsed.node_count();
-    let output_count = parsed.output_count();
-
-    let mut round = 1usize;
-    loop {
-        let (pruned, _root, next_unparticipated) =
-            extract_md_prune(&saturated, current_scope.clone(), unparticipated.clone());
-        unparticipated = next_unparticipated;
-
-        // Report the selected DAG's global MD/MC after every MD round, not just
-        // the e-graph size. Clone the pruned graph because the next round reuses it.
-        let round_egraph = saturate_egraph_local(pruned.clone(), Vec::new());
-        let round_saturated = wrap_pruned_egraph(round_egraph, _root, node_count, output_count);
-        let round_result = optimizer::extract_md(&round_saturated);
-        println!(
-            "[MD] round {round}: scope={}, remaining={}, eclasses={}, enodes={}, MD={}, MC={}, MD^2*MC={}, nodes={}",
-            current_scope.len(),
-            unparticipated.len(),
-            pruned.number_of_classes(),
-            pruned.total_size(),
-            round_result.dag_stats.md,
-            round_result.dag_stats.mc,
-            round_result.dag_stats.md * round_result.dag_stats.md * round_result.dag_stats.mc,
-            round_result.dag_stats.total_nodes
-        );
-
-        if unparticipated.is_empty() {
-            // Re-extract the final selected implementation for serialization.
-            let final_egraph = saturate_egraph_local(pruned, Vec::new());
-            let final_saturated = wrap_pruned_egraph(final_egraph, _root, node_count, output_count);
-            let result = optimizer::extract_md(&final_saturated);
-            println!(
-                "[MD] final: MD={}, MC={}, nodes={}",
-                result.dag_stats.md, result.dag_stats.mc, result.dag_stats.total_nodes
+        while !unparticipated.is_empty() {
+            let metrics = analyze_pruned_dag(&current_egraph, current_root, None, &[]);
+            let scope = choose_guided_scope(
+                &current_egraph,
+                &unparticipated,
+                current_root,
+                ScopeMode::ReduceMd,
+                &metrics,
             );
-            write_dag_text("dag_md.txt", &result.dag)?;
-            break;
-        }
-
-        current_scope = choose_scope(&pruned, &unparticipated, _root);
-        let next_egraph = saturate_egraph_local(pruned, current_scope.clone());
-        saturated = wrap_pruned_egraph(next_egraph, _root, node_count, output_count);
-        round += 1;
-    }
-    Ok(())
-}
-
-fn run_mc(parsed: &dag_parser::ProgramDag) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n========== Local MC optimization ==========");
-    let (mut saturated, mut current_scope, mut unparticipated, mut accepted_state) =
-        build_initial_local_state(parsed)?;
-    let node_count = parsed.node_count();
-    let output_count = parsed.output_count();
-
-    // Baseline is the MC of the untouched raw DAG representation.
-    let mut accepted_mc = count_pruned_mc(&accepted_state.egraph, accepted_state.root);
-    let mut round = 1usize;
-
-    loop {
-        println!(
-            "[MC] round {round}: trying scope={}, remaining_before={}, accepted_MC={}",
-            current_scope.len(),
-            unparticipated.len(),
-            accepted_mc
-        );
-
-        let (pruned, pruned_root, next_unparticipated) =
-            extract_global_mc_prune(&saturated, current_scope.clone(), unparticipated.clone());
-        let candidate_mc = count_pruned_mc(&pruned, pruned_root);
-
-        if candidate_mc > accepted_mc {
-            println!(
-                "[MC] round {round}: REJECTED (MC {} -> {}); rolling back and skipping this scope",
-                accepted_mc, candidate_mc
-            );
-
-            // Roll back to the previous accepted pruned EGraph and its
-            // unparticipated set. Remove only IDs from this attempted scope
-            // that are actually present in that set; extra scope IDs are fine.
-            let failed_scope: HashSet<Id> = current_scope
-                .iter()
-                .map(|&id| accepted_state.egraph.find(id))
-                .collect();
-
-            unparticipated.retain(|&id| {
-                !failed_scope.contains(&accepted_state.egraph.find(id))
-            });
-
-            if unparticipated.is_empty() {
-                println!("[MC] no untried seeds remain; keeping the last accepted graph.");
+            if scope.is_empty() {
                 break;
             }
 
-            current_scope = choose_scope(
-                &accepted_state.egraph,
-                &unparticipated,
-                accepted_state.root,
-            );
-            let next_egraph =
-                saturate_egraph_local(accepted_state.egraph.clone(), current_scope.clone());
-            saturated = wrap_pruned_egraph(
-                next_egraph,
-                accepted_state.root,
-                node_count,
-                output_count,
+            let sat_egraph = saturate_egraph_local(current_egraph.clone(), scope.clone());
+            let saturated = wrap_pruned_egraph(sat_egraph, current_root, node_count, output_count);
+
+            let (pruned, new_root, next_unparticipated) =
+                extract_md_prune(&saturated, scope.clone(), unparticipated.clone());
+
+            let post_metrics = analyze_pruned_dag(&pruned, new_root, None, &[]);
+            current_egraph = pruned;
+            current_root = new_root;
+            unparticipated = next_unparticipated;
+
+            if post_metrics.global_md < best_md {
+                best_md = post_metrics.global_md;
+                checkpoints
+                    .entry(best_md)
+                    .or_insert_with(|| (current_egraph.clone(), current_root));
+            }
+
+            println!(
+                "[Phase 1][Epoch {epoch}][Round {round}] scope={}, remaining={}, MD={}, eclasses={}",
+                scope.len(),
+                unparticipated.len(),
+                post_metrics.global_md,
+                current_egraph.number_of_classes(),
             );
             round += 1;
-            continue;
         }
 
-        // Accept this round, even if MC is unchanged. The pruning routine's
-        // participation bookkeeping becomes the accepted history.
-        accepted_mc = candidate_mc;
-        unparticipated = next_unparticipated;
-        println!(
-            "[MC] round {round}: accepted MC={}, remaining={}, eclasses={}, enodes={}",
-            accepted_mc,
-            unparticipated.len(),
-            pruned.number_of_classes(),
-            pruned.total_size()
-        );
-
-        accepted_state = wrap_pruned_egraph(
-            pruned,
-            pruned_root,
-            node_count,
-            output_count,
-        );
-
-        if unparticipated.is_empty() {
+        if best_md >= epoch_start_md {
+            println!("[Phase 1] Converged at Epoch {epoch} with min MD = {best_md}.");
             break;
         }
-
-        current_scope = choose_scope(
-            &accepted_state.egraph,
-            &unparticipated,
-            accepted_state.root,
-        );
-        let next_egraph =
-            saturate_egraph_local(accepted_state.egraph.clone(), current_scope.clone());
-        saturated = wrap_pruned_egraph(
-            next_egraph,
-            accepted_state.root,
-            node_count,
-            output_count,
-        );
-        round += 1;
     }
 
-    // Final extraction is performed only on the last accepted graph, never on
-    // a rejected candidate.
-    let result = optimizer::extract_global_mc(&accepted_state);
+    checkpoints
+}
+
+/// Phase 2: Hotspot-Cost-Guided Local Hardware-Cost Optimization for a fixed `md_limit = D`.
+///
+/// Strictly maintains `MD <= md_limit` and monotonically non-increasing global hardware cost.
+fn run_phase2_hw_cost(
+    start_egraph: EGraph<lang::FheLang, ()>,
+    start_root: Id,
+    node_count: usize,
+    output_count: usize,
+    md_limit: usize,
+    level_mul_costs: &[f64],
+) -> Result<(RecExpr<lang::FheLang>, f64, usize, usize), String> {
+    println!("\n---------- Phase 2: Hardware-Cost Optimization (MD <= {md_limit}) ----------");
+
+    let mut current_egraph = start_egraph;
+    let mut current_root = current_egraph.find(start_root);
+
+    // Baseline exact evaluation on the starting DAG.
+    let init_sat =
+        wrap_pruned_egraph(current_egraph.clone(), current_root, node_count, output_count);
+    let init_out = HardwareCostExtractor::from_saturated(&init_sat).solve(
+        md_limit,
+        level_mul_costs,
+        MODSWITCH_COST,
+    )?;
+    let mut best_expr = init_out.expr;
+    let mut best_cost = init_out.total_cost;
+    let mut best_md = init_out.md;
+    let mut best_mc = init_out.mc;
+
     println!(
-        "[MC] final accepted result: MD={}, MC={}, nodes={}",
-        result.dag_stats.md, result.dag_stats.mc, result.dag_stats.total_nodes
+        "[Phase 2][D={md_limit}] Baseline: cost={best_cost:.2}, MD={best_md}, MC={best_mc}"
     );
-    write_dag_text("dag_mc.txt", &result.dag)?;
-    Ok(())
+
+    for epoch in 1..=MAX_EPOCHS_HW {
+        let epoch_start_cost = best_cost;
+        let mut unparticipated = refill_unparticipated(&current_egraph, current_root);
+        let mut round = 1usize;
+
+        while !unparticipated.is_empty() {
+            let metrics = analyze_pruned_dag(
+                &current_egraph,
+                current_root,
+                Some(md_limit),
+                level_mul_costs,
+            );
+            let scope = choose_guided_scope(
+                &current_egraph,
+                &unparticipated,
+                current_root,
+                ScopeMode::ReduceHardwareCost,
+                &metrics,
+            );
+            if scope.is_empty() {
+                break;
+            }
+
+            let sat_egraph = saturate_egraph_local(current_egraph.clone(), scope.clone());
+            let saturated = wrap_pruned_egraph(sat_egraph, current_root, node_count, output_count);
+
+            let out = HardwareCostExtractor::from_saturated(&saturated).solve(
+                md_limit,
+                level_mul_costs,
+                MODSWITCH_COST,
+            )?;
+
+            // Monotonic acceptance + prune.
+            if out.total_cost <= best_cost + 1e-9 {
+                let (pruned, new_root, next_unparticipated) = prune_from_selected_nodes(
+                    &saturated.egraph,
+                    saturated.root,
+                    &out.selected_nodes,
+                    &scope,
+                    &unparticipated,
+                );
+                current_egraph = pruned;
+                current_root = new_root;
+                unparticipated = next_unparticipated;
+
+                if out.total_cost < best_cost - 1e-9 {
+                    best_cost = out.total_cost;
+                    best_md = out.md;
+                    best_mc = out.mc;
+                    best_expr = out.expr;
+                }
+            } else {
+                // Safeguard rollback: skip this scope without regressing.
+                let failed_scope: HashSet<Id> = scope
+                    .iter()
+                    .map(|&id| current_egraph.find(id))
+                    .collect();
+                unparticipated.retain(|&id| !failed_scope.contains(&current_egraph.find(id)));
+            }
+
+            println!(
+                "[Phase 2][D={md_limit}][Epoch {epoch}][Round {round}] scope={}, rem={}, best_cost={best_cost:.2}, MD={best_md}, MC={best_mc}",
+                scope.len(),
+                unparticipated.len(),
+            );
+            round += 1;
+        }
+
+        if epoch_start_cost - best_cost <= 1e-6 {
+            println!(
+                "[Phase 2][D={md_limit}] Converged at Epoch {epoch}: cost={best_cost:.2}, MD={best_md}, MC={best_mc}"
+            );
+            break;
+        }
+    }
+
+    Ok((best_expr, best_cost, best_md, best_mc))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -465,10 +352,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parsed = dag_parser::ProgramDag::parse(&program)
         .map_err(|e| io::Error::other(format!("Failed to parse {INPUT_DAG_PATH}: {e}")))?;
     let node_count = parsed.node_count();
+    let output_count = parsed.output_count();
 
     println!("Input DAG: {INPUT_DAG_PATH}");
     println!("Arithmetic/input nodes: {node_count}");
-    println!("Local scope strategy: one seed + parent/grandparent-rooted depth-2 subtree (up to 7 nodes on a binary tree)");
 
     // Measure the original DAG as written, before any rewriting or extraction.
     let original = evaluator::evaluate_dag(&program)
@@ -480,13 +367,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         original.stats.fhe_cost,
         original.stats.total_nodes
     );
-    println!("Original DAG:\n{program}");
 
-    // These are deliberately independent runs. MC starts again from dag.txt,
-    // not from the MD-optimized output.
-    run_md(&parsed)?;
-    run_mc(&parsed)?;
+    let (raw_egraph, raw_root) = parsed
+        .to_egraph()
+        .map_err(|e| io::Error::other(format!("Failed to build raw EGraph: {e}")))?;
 
-    println!("\nSaved optimized DAGs: dag_md.txt and dag_mc.txt");
+    // 1. Phase 1: Reduce MD and capture feasible checkpoints across the MD range.
+    let checkpoints = run_phase1_md_checkpoints(raw_egraph, raw_root, node_count, output_count);
+
+    // 2. Outer MD Sweep: for each target budget D in [D_min, D_orig], run Phase 2.
+    let d_min = *checkpoints.keys().next().unwrap_or(&0);
+    let d_max = *checkpoints.keys().next_back().unwrap_or(&0);
+
+    println!("\n========== Outer MD Sweep (D = {d_min}..={d_max}) ==========");
+    let mut summary_rows: Vec<(usize, usize, usize, f64)> = Vec::new();
+
+    for d in d_min..=d_max {
+        // Pick the closest checkpoint whose MD <= d (largest key <= d).
+        let Some((_, (ckpt_egraph, ckpt_root))) = checkpoints.range(..=d).next_back() else {
+            continue;
+        };
+
+        // Decoupled hardware cost table: swap `seal_n16384_demo_costs(d)` with
+        // `fhe_cost_model` queries once your full hardware model is calibrated.
+        let level_mul_costs = seal_n16384_demo_costs(d);
+
+        match run_phase2_hw_cost(
+            ckpt_egraph.clone(),
+            *ckpt_root,
+            node_count,
+            output_count,
+            d,
+            &level_mul_costs,
+        ) {
+            Ok((best_expr, best_cost, achieved_md, achieved_mc)) => {
+                summary_rows.push((d, achieved_md, achieved_mc, best_cost));
+                let out_path = format!("hw_opt_dag_D{d}.txt");
+                write_recexpr_dag_text(&out_path, &best_expr)?;
+            }
+            Err(err) => {
+                eprintln!("[Sweep][D={d}] Skipped due to solver error: {err}");
+            }
+        }
+    }
+
+    println!("\n========== Pareto Summary (Budget D vs Hardware Cost) ==========");
+    println!("{:<8} {:<8} {:<8} {:<16}", "Budget_D", "MD", "MC", "HW_Cost (us)");
+    for (d, md, mc, cost) in summary_rows {
+        println!("{:<8} {:<8} {:<8} {:<16.2}", d, md, mc, cost);
+    }
+
     Ok(())
 }
