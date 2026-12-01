@@ -1,12 +1,13 @@
 //! Global Level-Indexed Hardware-Cost DAG Extraction with an MD Upper Bound.
 //!
-//! Optimizations for fast HiGHS MIP solving on large DAGs:
+//! Fast MIP formulation for HiGHS:
 //! 1. Tight per-class depth upper bounds `max_depth_ub[c]` (reverse pass from root <= D),
 //!    restricting `y[n, d]` binary variables strictly to `node_min_depth..=max_depth_ub[owner]`.
-//! 2. Tarjan SCC decomposition: `rank` big-M acyclicity variables/constraints are generated
-//!    ONLY for e-classes inside non-trivial strongly connected components (cycles),
-//!    eliminating ~90% of big-M constraints on DAG regions outside the local scope.
-//! 3. Practical per-solve time limit (`15.0s`) so pathological local symmetry never stalls a sweep.
+//! 2. Single-node e-class variable sharing: e-classes with only 1 candidate e-node reuse
+//!    `used[c]` directly as `selected[n]`, cutting binary variables and constraints in half.
+//! 3. Tarjan SCC decomposition: `rank` big-M acyclicity variables/constraints are generated
+//!    ONLY for e-classes inside non-trivial strongly connected components (cycles).
+//! 4. Practical per-solve time limit (`5.0s`) so pathological local symmetry never stalls a sweep.
 
 use crate::egraph_builder::SaturatedEGraph;
 use crate::lang::FheLang;
@@ -20,9 +21,8 @@ use good_lp::{
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Per-solve wall-clock limit (seconds). If a local window creates extreme symmetry,
-/// the caller skips that window and moves on rather than hanging for minutes.
-const HW_COST_EXTRACTION_TIMEOUT_SECS: f64 = 15.0;
+/// Per-solve wall-clock limit (seconds).
+const HW_COST_EXTRACTION_TIMEOUT_SECS: f64 = 5.0;
 
 /// Result of a Level-Indexed Hardware-Cost extraction.
 #[derive(Clone, Debug)]
@@ -109,26 +109,23 @@ impl<'a> HardwareCostExtractor<'a> {
             }
         }
 
-        // Compute tight per-class depth upper bounds from root <= md_limit.
-        let max_depth_ub =
-            compute_max_depth_upper_bounds(self.egraph, &class_ids, &class_index, root_index, md_limit);
+        let max_depth_ub = compute_max_depth_upper_bounds(
+            self.egraph,
+            &class_ids,
+            &class_index,
+            root_index,
+            md_limit,
+        );
 
-        let mut variables = ProblemVariables::new();
+        // First pass: filter valid candidate e-nodes per e-class before creating MIP variables.
+        struct FilteredCand {
+            node: FheLang,
+            children: Vec<usize>,
+            is_mul: bool,
+            min_depth: usize,
+        }
 
-        let used: Vec<Variable> = (0..class_count)
-            .map(|_| variables.add(variable().binary()))
-            .collect();
-
-        let depth: Vec<Variable> = (0..class_count)
-            .map(|c| {
-                let ub = max_depth_ub[c].min(md_limit) as f64;
-                variables.add(variable().min(0.0).max(ub))
-            })
-            .collect();
-
-        let mut records = Vec::<NodeRecord>::new();
-        let mut nodes_by_class = vec![Vec::<usize>::new(); class_count];
-
+        let mut filtered_by_class: Vec<Vec<FilteredCand>> = vec![Vec::new(); class_count];
         for (owner, class_id) in class_ids.iter().copied().enumerate() {
             let owner_ub = max_depth_ub[owner].min(md_limit);
             'node: for node in &self.egraph[class_id].nodes {
@@ -161,10 +158,51 @@ impl<'a> HardwareCostExtractor<'a> {
                     continue;
                 }
 
-                let selected = variables.add(variable().binary());
+                filtered_by_class[owner].push(FilteredCand {
+                    node: node.clone(),
+                    children,
+                    is_mul,
+                    min_depth: node_min_depth,
+                });
+            }
+        }
+
+        if filtered_by_class[root_index].is_empty() {
+            return Err(format!(
+                "MD bound {md_limit} is infeasible: no root implementation remains after pruning"
+            ));
+        }
+
+        let mut variables = ProblemVariables::new();
+
+        let used: Vec<Variable> = (0..class_count)
+            .map(|_| variables.add(variable().binary()))
+            .collect();
+
+        let depth: Vec<Variable> = (0..class_count)
+            .map(|c| {
+                let ub = max_depth_ub[c].min(md_limit) as f64;
+                variables.add(variable().min(0.0).max(ub))
+            })
+            .collect();
+
+        let mut records = Vec::<NodeRecord>::new();
+        let mut nodes_by_class = vec![Vec::<usize>::new(); class_count];
+
+        for (owner, cands) in filtered_by_class.into_iter().enumerate() {
+            let owner_ub = max_depth_ub[owner].min(md_limit);
+            let single_cand = cands.len() == 1;
+            for cand in cands {
+                // If an e-class has only 1 candidate e-node, reuse `used[owner]` directly!
+                let selected = if single_cand {
+                    used[owner]
+                } else {
+                    variables.add(variable().binary())
+                };
+
                 let mut level_vars = Vec::new();
-                if is_mul {
-                    for d in node_min_depth..=owner_ub {
+                if cand.is_mul {
+                    for d in cand.min_depth..=owner_ub {
                         level_vars.push((d, variables.add(variable().binary())));
                     }
                 }
@@ -172,21 +210,15 @@ impl<'a> HardwareCostExtractor<'a> {
                 let record_index = records.len();
                 records.push(NodeRecord {
                     owner,
-                    node: node.clone(),
-                    children,
-                    is_mul,
-                    min_depth: node_min_depth,
+                    node: cand.node,
+                    children: cand.children,
+                    is_mul: cand.is_mul,
+                    min_depth: cand.min_depth,
                     selected,
                     level_vars,
                 });
                 nodes_by_class[owner].push(record_index);
             }
-        }
-
-        if nodes_by_class[root_index].is_empty() {
-            return Err(format!(
-                "MD bound {md_limit} is infeasible: no root implementation remains after pruning"
-            ));
         }
 
         // Identify cyclic SCCs so rank variables/constraints are added ONLY where cycles exist.
@@ -243,8 +275,11 @@ impl<'a> HardwareCostExtractor<'a> {
         // 1. Root must be used.
         model = model.with((used[root_index] - 1.0).eq(0.0));
 
-        // 2. Every used e-class selects exactly one e-node: sum x[n] = u[c].
+        // 2. Every used e-class selects exactly one e-node (skip trivial 1-node classes where selected == used).
         for (class, record_indices) in nodes_by_class.iter().enumerate() {
+            if record_indices.len() == 1 {
+                continue;
+            }
             let mut selected_sum = Expression::from(0.0);
             for &record_index in record_indices {
                 selected_sum += records[record_index].selected;
@@ -255,9 +290,13 @@ impl<'a> HardwareCostExtractor<'a> {
         // 3. Link depth and rank witnesses to used[c].
         for class in 0..class_count {
             let ub = max_depth_ub[class].min(md_limit) as f64;
-            model = model.with((depth[class] - ub * used[class]).leq(0.0));
+            if ub > 0.0 {
+                model = model.with((depth[class] - ub * used[class]).leq(0.0));
+            }
             if let Some(lb) = min_depth_lb[class] {
-                model = model.with((depth[class] - (lb as f64) * used[class]).geq(0.0));
+                if lb > 0 {
+                    model = model.with((depth[class] - (lb as f64) * used[class]).geq(0.0));
+                }
             }
             if let (Some(r_var), Some(sid)) = (rank[class], scc_id[class]) {
                 let sz = scc_sizes[&sid] as f64;
@@ -301,7 +340,7 @@ impl<'a> HardwareCostExtractor<'a> {
             );
         }
 
-        // 6. Acyclicity (only within same cyclic SCC!) and multiplicative depth constraints.
+        // 6. Acyclicity (only within same cyclic SCC) and multiplicative depth constraints.
         for record in &records {
             let increment = if record.is_mul { 1.0 } else { 0.0 };
             let owner_scc = scc_id[record.owner];
@@ -477,8 +516,6 @@ fn compute_min_depth_lower_bounds(
     lb
 }
 
-/// Shortest-path relaxation from `root` (with `ub[root] = md_limit`) to compute the largest
-/// valid depth any e-class can ever hold in an extraction with `MD <= md_limit`.
 fn compute_max_depth_upper_bounds(
     egraph: &EGraph<FheLang, ()>,
     class_ids: &[Id],
@@ -487,8 +524,6 @@ fn compute_max_depth_upper_bounds(
     md_limit: usize,
 ) -> Vec<usize> {
     let n = class_ids.len();
-    // An e-class can be realized via its cheapest-depth e-node, so in a backward pass
-    // we take the MAX over parent requirements (since any parent could select it).
     let mut ub = vec![0usize; n];
     ub[root_index] = md_limit;
 
@@ -513,8 +548,6 @@ fn compute_max_depth_upper_bounds(
     ub
 }
 
-/// Tarjan's strongly connected components on e-classes.
-/// Returns `Some(scc_id)` only for e-classes in SCCs with size >= 2 (actual cycles).
 fn compute_cyclic_sccs(class_count: usize, records: &[NodeRecord]) -> Vec<Option<usize>> {
     let mut adj = vec![Vec::<usize>::new(); class_count];
     for rec in records {
