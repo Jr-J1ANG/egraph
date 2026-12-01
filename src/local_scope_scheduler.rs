@@ -1,9 +1,4 @@
 //! Guided Local Scope Selection & Multi-Pass Driver for MD + Hardware-Cost Optimization.
-//!
-//! Works directly with `egg_local`'s `prune()` and `unparticipated` tracking:
-//! - Phase 1 (`ScopeMode::ReduceMd`): Critical-Path-Guided (slack == 0) seed & parent selection.
-//! - Phase 2 (`ScopeMode::ReduceHardwareCost`): Hotspot-Cost-Guided (highest W[l]) seed & parent selection.
-//! - Multi-Pass (Epoch) loop: refills `unparticipated` after each full pass if global metric improved.
 
 use crate::lang::FheLang;
 use egg::{EGraph, Id, Language};
@@ -17,22 +12,16 @@ pub enum ScopeMode {
     ReduceHardwareCost,
 }
 
-/// Per-eclass DAG metrics computed on a pruned (1-enode-per-eclass) EGraph.
 #[derive(Clone, Debug)]
 pub struct DagMetrics {
     pub asap: HashMap<Id, usize>,
     pub alap: HashMap<Id, usize>,
     pub slack: HashMap<Id, usize>,
     pub is_mul: HashMap<Id, bool>,
-    /// Estimated hardware cost of each e-class (Mul gets W[alap - 1], others 0.0).
     pub hw_cost: HashMap<Id, f64>,
     pub global_md: usize,
 }
 
-/// Compute ASAP, ALAP, slack, and per-node hardware cost on a pruned EGraph.
-///
-/// `md_budget`: if `Some(D)` (Phase 2), ALAP is anchored at `D` (Eager ModSwitch semantics).
-/// If `None` (Phase 1), ALAP is anchored at `global_md`.
 pub fn analyze_pruned_dag(
     egraph: &EGraph<FheLang, ()>,
     root: Id,
@@ -41,7 +30,6 @@ pub fn analyze_pruned_dag(
 ) -> DagMetrics {
     let root = egraph.find(root);
 
-    // 1. Collect post-order topological traversal from root.
     let mut visited = HashSet::new();
     let mut post_order = Vec::new();
     fn dfs_post(
@@ -63,7 +51,6 @@ pub fn analyze_pruned_dag(
     }
     dfs_post(root, egraph, &mut visited, &mut post_order);
 
-    // 2. Forward pass: ASAP depth.
     let mut asap = HashMap::with_capacity(post_order.len());
     let mut is_mul = HashMap::with_capacity(post_order.len());
     for &id in &post_order {
@@ -86,7 +73,6 @@ pub fn analyze_pruned_dag(
     let global_md = *asap.get(&root).unwrap_or(&0);
     let target_d = md_budget.unwrap_or(global_md).max(global_md);
 
-    // 3. Backward pass: ALAP depth (anchor root at target_d).
     let mut alap = HashMap::with_capacity(post_order.len());
     for &id in &post_order {
         alap.insert(id, target_d);
@@ -106,7 +92,6 @@ pub fn analyze_pruned_dag(
         }
     }
 
-    // 4. Slack and per-node hardware cost.
     let mut slack = HashMap::with_capacity(post_order.len());
     let mut hw_cost = HashMap::with_capacity(post_order.len());
     for &id in &post_order {
@@ -136,8 +121,6 @@ pub fn analyze_pruned_dag(
     }
 }
 
-/// Guided parent lookup: instead of picking an arbitrary parent, prefer parents
-/// that align with the current optimization objective (critical path or high cost).
 fn find_guided_parent_enode(
     egraph: &EGraph<FheLang, ()>,
     child: Id,
@@ -254,10 +237,6 @@ fn collect_subtree(
     }
 }
 
-/// Select the next `local_scope` from `unparticipated` using guided seed & parent selection.
-///
-/// Keeps the same 2-hop grandparent-rooted neighborhood (<= 7 e-classes) as `main.rs`
-/// so local saturation stays fast and bounded.
 pub fn choose_guided_scope(
     egraph: &EGraph<FheLang, ()>,
     unparticipated: &[Id],
@@ -267,7 +246,6 @@ pub fn choose_guided_scope(
 ) -> Vec<Id> {
     let root = egraph.find(root);
 
-    // 1. Pick the highest-priority seed from `unparticipated`.
     let seed = unparticipated
         .iter()
         .map(|&id| egraph.find(id))
@@ -295,7 +273,6 @@ pub fn choose_guided_scope(
         return Vec::new();
     };
 
-    // 2. Climb up to 2 hops along guided parents to form a grandparent-rooted window.
     let (scope_root, scope_root_enode, forced_child_enode) =
         match find_guided_parent_enode(egraph, seed, root, mode, metrics) {
             Some((parent, parent_enode)) => {
@@ -333,24 +310,52 @@ pub fn choose_guided_scope(
     scope
 }
 
-/// Refill `unparticipated` with all non-root canonical e-classes for the next Epoch.
-pub fn refill_unparticipated(egraph: &EGraph<FheLang, ()>, root: Id) -> Vec<Id> {
+/// Smart candidate seed pool per Epoch:
+/// - `ReduceMd`: only critical-path (`slack == 0`) arithmetic e-classes (skips off-critical-path
+///   adder trees, cutting Phase 1 rounds by ~5x).
+/// - `ReduceHardwareCost`: only `Mul` e-classes and `Add`/`Neg` e-classes whose children include
+///   a `Mul` (enabling `a*c + b*c -> (a+b)*c` factoring while skipping pure output adder trees).
+pub fn refill_unparticipated_guided(
+    egraph: &EGraph<FheLang, ()>,
+    root: Id,
+    mode: ScopeMode,
+    metrics: &DagMetrics,
+) -> Vec<Id> {
     let root = egraph.find(root);
     let mut list: Vec<Id> = egraph
         .classes()
         .map(|c| egraph.find(c.id))
-        .filter(|&id| id != root)
+        .filter(|&id| {
+            if id == root {
+                return false;
+            }
+            let Some(node) = egraph[id].nodes.first() else {
+                return false;
+            };
+            if node.children().is_empty() {
+                // Skip leaves (constants / inputs) as direct seeds; they are pulled in as children.
+                return false;
+            }
+            match mode {
+                ScopeMode::ReduceMd => *metrics.slack.get(&id).unwrap_or(&usize::MAX) == 0,
+                ScopeMode::ReduceHardwareCost => {
+                    if matches!(node, FheLang::Mul(_)) {
+                        return true;
+                    }
+                    // Include Add/Neg only if at least one child is a Mul (factoring candidate).
+                    node.children()
+                        .iter()
+                        .any(|&c| *metrics.is_mul.get(&egraph.find(c)).unwrap_or(&false))
+                }
+            }
+        })
         .collect();
     list.sort_unstable();
     list.dedup();
     list
 }
 
-/// Ready-to-use demo cost table from your SEAL N=16384 (scale=2^40) benchmark:
-/// Fixed (results1.csv) + Immediate/Relin (relin_results1.csv) in microseconds.
-/// Index `l` = input ciphertext level (0 = freshest / 9 limbs, 7 = deepest / 2 limbs).
 pub fn seal_n16384_demo_costs(md_limit: usize) -> Vec<f64> {
-    // avg_us(mul) + avg_us(relin) for N=16384, scale=2^40
     const TABLE: [f64; 8] = [
         1509.85 + 16047.03, // level 0 (9 limbs)
         1339.57 + 13143.16, // level 1 (8 limbs)
