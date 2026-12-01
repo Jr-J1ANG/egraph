@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use egraph_builder::{saturate_egraph_local, InputKind, SaturatedEGraph};
 use hw_cost_extractor::HardwareCostExtractor;
 use local_scope_scheduler::{
-    analyze_pruned_dag, choose_guided_scope, refill_unparticipated, seal_n16384_demo_costs,
+    analyze_pruned_dag, choose_guided_scope, refill_unparticipated_guided, seal_n16384_demo_costs,
     ScopeMode,
 };
 use optimizer::extract_md_prune;
@@ -25,15 +25,15 @@ mod optimizer;
 mod print;
 mod rules;
 
-// dag.txt is read from the current working directory.
 const INPUT_DAG_PATH: &str = "dag.txt";
-/// Maximum multi-pass epochs for Phase 1 (MD reduction) and Phase 2 (HW cost).
-const MAX_EPOCHS_MD: usize = 3;
-const MAX_EPOCHS_HW: usize = 5;
-/// Optional per-level-drop cost for Eager ModSwitch (0.0 = pure Mul+Relin cost).
+const MAX_EPOCHS_MD: usize = 2;
+const MAX_EPOCHS_HW: usize = 3;
 const MODSWITCH_COST: f64 = 0.0;
 
-/// Serialize a RecExpr<FheLang> to the benchmark `n{i} = ... / outputs = ...` format.
+fn flush_out() {
+    let _ = io::stdout().flush();
+}
+
 fn write_recexpr_dag_text(path: &str, expr: &RecExpr<lang::FheLang>) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
     let nodes = expr.as_ref();
@@ -95,8 +95,6 @@ fn wrap_pruned_egraph(
     }
 }
 
-/// Self-contained prune mirroring `egg_local/src/prune.rs` semantics,
-/// accepting `selected_nodes: &HashMap<Id, FheLang>` directly from `HardwareCostExtractor`.
 fn prune_from_selected_nodes(
     saturated: &EGraph<lang::FheLang, ()>,
     root: Id,
@@ -157,10 +155,6 @@ fn prune_from_selected_nodes(
     (pruned, rebuilt_root, new_unparticipated)
 }
 
-/// Phase 1: Critical-Path-Guided Local MD Reduction with Multi-Pass Epochs.
-///
-/// Records a checkpoint `(EGraph, root)` the first time each global MD `d` is reached,
-/// so Phase 2 can start every `md_limit = D` sweep from a compact, already-feasible DAG.
 fn run_phase1_md_checkpoints(
     raw_egraph: EGraph<lang::FheLang, ()>,
     raw_root: Id,
@@ -179,10 +173,13 @@ fn run_phase1_md_checkpoints(
         "[Phase 1] Initial MD = {best_md}, eclasses = {}",
         current_egraph.number_of_classes()
     );
+    flush_out();
 
     for epoch in 1..=MAX_EPOCHS_MD {
         let epoch_start_md = best_md;
-        let mut unparticipated = refill_unparticipated(&current_egraph, current_root);
+        let init_m = analyze_pruned_dag(&current_egraph, current_root, None, &[]);
+        let mut unparticipated =
+            refill_unparticipated_guided(&current_egraph, current_root, ScopeMode::ReduceMd, &init_m);
         let mut round = 1usize;
 
         while !unparticipated.is_empty() {
@@ -223,11 +220,13 @@ fn run_phase1_md_checkpoints(
                 post_metrics.global_md,
                 current_egraph.number_of_classes(),
             );
+            flush_out();
             round += 1;
         }
 
         if best_md >= epoch_start_md {
             println!("[Phase 1] Converged at Epoch {epoch} with min MD = {best_md}.");
+            flush_out();
             break;
         }
     }
@@ -235,9 +234,6 @@ fn run_phase1_md_checkpoints(
     checkpoints
 }
 
-/// Phase 2: Hotspot-Cost-Guided Local Hardware-Cost Optimization for a fixed `md_limit = D`.
-///
-/// Strictly maintains `MD <= md_limit` and monotonically non-increasing global hardware cost.
 fn run_phase2_hw_cost(
     start_egraph: EGraph<lang::FheLang, ()>,
     start_root: Id,
@@ -247,11 +243,11 @@ fn run_phase2_hw_cost(
     level_mul_costs: &[f64],
 ) -> Result<(RecExpr<lang::FheLang>, f64, usize, usize), String> {
     println!("\n---------- Phase 2: Hardware-Cost Optimization (MD <= {md_limit}) ----------");
+    flush_out();
 
     let mut current_egraph = start_egraph;
     let mut current_root = current_egraph.find(start_root);
 
-    // Baseline exact evaluation on the starting DAG.
     let init_sat =
         wrap_pruned_egraph(current_egraph.clone(), current_root, node_count, output_count);
     let init_out = HardwareCostExtractor::from_saturated(&init_sat).solve(
@@ -267,10 +263,22 @@ fn run_phase2_hw_cost(
     println!(
         "[Phase 2][D={md_limit}] Baseline: cost={best_cost:.2}, MD={best_md}, MC={best_mc}"
     );
+    flush_out();
 
     for epoch in 1..=MAX_EPOCHS_HW {
         let epoch_start_cost = best_cost;
-        let mut unparticipated = refill_unparticipated(&current_egraph, current_root);
+        let init_m = analyze_pruned_dag(
+            &current_egraph,
+            current_root,
+            Some(md_limit),
+            level_mul_costs,
+        );
+        let mut unparticipated = refill_unparticipated_guided(
+            &current_egraph,
+            current_root,
+            ScopeMode::ReduceHardwareCost,
+            &init_m,
+        );
         let mut round = 1usize;
 
         while !unparticipated.is_empty() {
@@ -294,38 +302,38 @@ fn run_phase2_hw_cost(
             let sat_egraph = saturate_egraph_local(current_egraph.clone(), scope.clone());
             let saturated = wrap_pruned_egraph(sat_egraph, current_root, node_count, output_count);
 
-            let out = HardwareCostExtractor::from_saturated(&saturated).solve(
+            match HardwareCostExtractor::from_saturated(&saturated).solve(
                 md_limit,
                 level_mul_costs,
                 MODSWITCH_COST,
-            )?;
+            ) {
+                Ok(out) if out.total_cost <= best_cost + 1e-9 => {
+                    let (pruned, new_root, next_unparticipated) = prune_from_selected_nodes(
+                        &saturated.egraph,
+                        saturated.root,
+                        &out.selected_nodes,
+                        &scope,
+                        &unparticipated,
+                    );
+                    current_egraph = pruned;
+                    current_root = new_root;
+                    unparticipated = next_unparticipated;
 
-            // Monotonic acceptance + prune.
-            if out.total_cost <= best_cost + 1e-9 {
-                let (pruned, new_root, next_unparticipated) = prune_from_selected_nodes(
-                    &saturated.egraph,
-                    saturated.root,
-                    &out.selected_nodes,
-                    &scope,
-                    &unparticipated,
-                );
-                current_egraph = pruned;
-                current_root = new_root;
-                unparticipated = next_unparticipated;
-
-                if out.total_cost < best_cost - 1e-9 {
-                    best_cost = out.total_cost;
-                    best_md = out.md;
-                    best_mc = out.mc;
-                    best_expr = out.expr;
+                    if out.total_cost < best_cost - 1e-9 {
+                        best_cost = out.total_cost;
+                        best_md = out.md;
+                        best_mc = out.mc;
+                        best_expr = out.expr;
+                    }
                 }
-            } else {
-                // Safeguard rollback: skip this scope without regressing.
-                let failed_scope: HashSet<Id> = scope
-                    .iter()
-                    .map(|&id| current_egraph.find(id))
-                    .collect();
-                unparticipated.retain(|&id| !failed_scope.contains(&current_egraph.find(id)));
+                Ok(_) | Err(_) => {
+                    // Timeout or non-improving: skip this scope and move on immediately.
+                    let failed_scope: HashSet<Id> = scope
+                        .iter()
+                        .map(|&id| current_egraph.find(id))
+                        .collect();
+                    unparticipated.retain(|&id| !failed_scope.contains(&current_egraph.find(id)));
+                }
             }
 
             println!(
@@ -333,6 +341,7 @@ fn run_phase2_hw_cost(
                 scope.len(),
                 unparticipated.len(),
             );
+            flush_out();
             round += 1;
         }
 
@@ -340,6 +349,7 @@ fn run_phase2_hw_cost(
             println!(
                 "[Phase 2][D={md_limit}] Converged at Epoch {epoch}: cost={best_cost:.2}, MD={best_md}, MC={best_mc}"
             );
+            flush_out();
             break;
         }
     }
@@ -357,7 +367,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Input DAG: {INPUT_DAG_PATH}");
     println!("Arithmetic/input nodes: {node_count}");
 
-    // Measure the original DAG as written, before any rewriting or extraction.
     let original = evaluator::evaluate_dag(&program)
         .map_err(|e| io::Error::other(format!("Failed to evaluate original DAG: {e}")))?;
     println!(
@@ -367,6 +376,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         original.stats.fhe_cost,
         original.stats.total_nodes
     );
+    flush_out();
 
     let (raw_egraph, raw_root) = parsed
         .to_egraph()
@@ -380,16 +390,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let d_max = *checkpoints.keys().next_back().unwrap_or(&0);
 
     println!("\n========== Outer MD Sweep (D = {d_min}..={d_max}) ==========");
+    flush_out();
     let mut summary_rows: Vec<(usize, usize, usize, f64)> = Vec::new();
 
     for d in d_min..=d_max {
-        // Pick the closest checkpoint whose MD <= d (largest key <= d).
         let Some((_, (ckpt_egraph, ckpt_root))) = checkpoints.range(..=d).next_back() else {
             continue;
         };
 
-        // Decoupled hardware cost table: swap `seal_n16384_demo_costs(d)` with
-        // `fhe_cost_model` queries once your full hardware model is calibrated.
         let level_mul_costs = seal_n16384_demo_costs(d);
 
         match run_phase2_hw_cost(
@@ -416,6 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (d, md, mc, cost) in summary_rows {
         println!("{:<8} {:<8} {:<8} {:<16.2}", d, md, mc, cost);
     }
+    flush_out();
 
     Ok(())
 }
