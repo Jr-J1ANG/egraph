@@ -334,7 +334,7 @@ pub fn refill_unparticipated_guided(
                     set.insert(egraph.find(ch));
                 }
             }
-            for &p_enode in egraph[c].parents() {
+            for p_enode in egraph[c].parents() {
                 let p = egraph.find(p_enode);
                 if p != root {
                     set.insert(p);
