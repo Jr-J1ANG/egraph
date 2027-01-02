@@ -1,0 +1,11 @@
+/target/
+/opt_dags/
+/dag.txt
+/result.txt
+/audit/
+*.dot
+*.log
+*.tmp
+.env
+.env.*
+!.env.example

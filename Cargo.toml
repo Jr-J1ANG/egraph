@@ -1,0 +1,8 @@
+[package]
+name = "egraph"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egg = { path = "../egg_local" }
+fhe_cost_model = { path = "../fhe_cost_model" }
