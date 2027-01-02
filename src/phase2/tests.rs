@@ -727,7 +727,7 @@ fn reject_damaged_pool_and_unrepresentable_prices() {
 fn memo_reopens_lower_cost_and_md_and_respects_absence() {
     let p = prices(false);
     for d in [2, 255] {
-        let mut memo = memo::Memo::new(3, &p, d).unwrap();
+        let mut memo = memo::Memo::new(3, &p, d, 0).unwrap();
         let mut stats = Stats::default();
         let mut s = State {
             next: 1,
@@ -1050,4 +1050,93 @@ fn spread_rejects_tied_maximum() {
         let (_, _, t, _) = regions::expand(&g, &layout, base, 3).unwrap();
         assert_eq!(t.reason == "release", want);
     }
+}
+
+// Distributing through the last sum costs more multiplications, but permits
+// one less level. The cheaper fixed-N realization crosses an EVA boundary.
+#[test]
+fn price_whole_pool_at_achieved_md_not_the_budget() {
+    for (low, terms) in [(2, 2), (6, 5)] {
+        let x = (1..low).fold("x".to_owned(), |v, i| format!("(* {v} x{i})"));
+        let add = |parts: Vec<String>| {
+            parts
+                .into_iter()
+                .reduce(|a, b| format!("(+ {a} {b})"))
+                .unwrap()
+        };
+        let sum = add((0..terms).map(|i| format!("b{i}")).collect());
+        let shallow = add((0..terms).map(|i| format!("(* {x} (* a b{i}))")).collect());
+        let deep = format!("(* (* {x} a) {sum})");
+        let (mut g, r, src) = raw(&format!("(outputs {deep})"));
+        equate(&mut g, &deep, &shallow);
+        let d = low + 1;
+        for zero in [true, false] {
+            let fixed = prices(zero);
+            let dynamic = CostTable::eva(
+                d,
+                if zero {
+                    Alignment::ZeroCopy
+                } else {
+                    Alignment::Copy
+                },
+            )
+            .unwrap();
+            let expensive = solve(&g, r, &fixed, d, None, Strategy::Both)
+                .unwrap()
+                .best
+                .unwrap();
+            assert_eq!(expensive.md, d);
+            let oracle = extract(&g, r, &dynamic, d, None).unwrap().best.unwrap();
+            assert_eq!(oracle.md, low);
+            assert!(oracle.cost < expensive.dag.analyze(&dynamic).unwrap().cost);
+            for mode in [Strategy::Bound, Strategy::Merge, Strategy::Both] {
+                let winner = solve(&g, r, &dynamic, d, None, mode).unwrap().best.unwrap();
+                assert_eq!((winner.cost, winner.md), (oracle.cost, low));
+                assert_eq!(meaning(&src), meaning(&winner.dag));
+            }
+            // A separate deep output keeps the same pair of alternatives
+            // entirely in the higher band. Factoring should now win again.
+            let forced = (1..=d).fold("z".to_owned(), |v, i| format!("(* {v} z{i})"));
+            let (mut multi, root, _) = raw(&format!("(outputs {deep} {forced})"));
+            equate(&mut multi, &deep, &shallow);
+            let win = solve(&multi, root, &dynamic, d, None, Strategy::Both)
+                .unwrap()
+                .best
+                .unwrap();
+            assert_eq!(win.md, d);
+            assert_eq!(win.dag.stats().mc, 2 * d);
+        }
+    }
+}
+
+#[test]
+fn incomparable_prefixes_are_explored_across_degree_bands() {
+    let p = CostTable::eva(7, Alignment::Copy).unwrap();
+    let mut m = memo::Memo::new(50, &p, 7, 2).unwrap();
+    let mut stats = Stats::default();
+    let mut s = State {
+        next: 0,
+        pending: vec![Some((0, 1))],
+        selected: vec![None],
+        mul: vec![0; 7],
+        align: vec![0; 7],
+        md: 0,
+    };
+    s.mul[0] = 1;
+    assert!(!m.dominated(&s, &p, &mut stats).unwrap());
+    s.mul[0] = 0;
+    s.align[0] = 38;
+    // One multiplication beats 38 switches at N=8192, but loses at 32768.
+    for (d, less) in [(2, true), (7, false)] {
+        let t = p.for_depth(d);
+        assert_eq!(
+            t.mul_cost(1).unwrap() < 38. * t.modswitch_cost(1).unwrap(),
+            less
+        );
+    }
+    assert!(!m.dominated(&s, &p, &mut stats).unwrap());
+    s.align[0] = 0;
+    s.mul[0] = 1;
+    assert!(!m.dominated(&s, &p, &mut stats).unwrap());
+    assert!(m.dominated(&s, &p, &mut stats).unwrap());
 }

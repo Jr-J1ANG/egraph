@@ -4,7 +4,8 @@ use std::collections::hash_map::Entry;
 // A fixed pool and D have a fixed encoding. Key length encodes the cut.
 // An absent request must differ from a real (0,0) output request.
 pub(super) struct Memo {
-    prefixes: HashMap<Vec<u8>, (u64, usize)>,
+    prefixes: HashMap<Vec<u8>, ([u64; fhe_cost_model::EVA_BANDS.len()], usize)>,
+    min_md: usize,
     narrow: bool,
     key_bytes: usize,
 }
@@ -54,10 +55,18 @@ pub(super) fn pending_key(pending: &[Option<(usize, usize)>], narrow: bool) -> V
 }
 
 impl Memo {
-    pub(super) fn new(classes: usize, prices: &CostTable, d: usize) -> Result<Self, String> {
-        ensure_exact(classes, prices, d)?;
+    pub(super) fn new(
+        classes: usize,
+        prices: &CostTable,
+        d: usize,
+        min_md: usize,
+    ) -> Result<Self, String> {
+        for band in prices.bands(min_md) {
+            ensure_exact(classes, band, d)?;
+        }
         Ok(Self {
             prefixes: HashMap::new(),
+            min_md,
             narrow: d < 255,
             key_bytes: 0,
         })
@@ -69,18 +78,27 @@ impl Memo {
         stats: &mut Stats,
     ) -> Result<bool, String> {
         let key = pending_key(&s.pending[..=s.next], self.narrow);
-        let paid = prices.score(&s.mul, &s.align).map_err(|e| e.to_string())?;
-        let value = (paid as u64, s.md);
+        // Equal pending demands imply identical possible suffixes. Prefix
+        // order can flip with N, so require dominance in every reachable band.
+        let mut paid = [0; fhe_cost_model::EVA_BANDS.len()];
+        for (x, band) in paid.iter_mut().zip(prices.bands(self.min_md)) {
+            *x = band
+                .score_fixed(&s.mul, &s.align)
+                .map_err(|e| e.to_string())? as u64;
+        }
+        let value = (paid, s.md);
         stats.probes += 1;
         match self.prefixes.entry(key) {
-            Entry::Occupied(mut slot) if value < *slot.get() => {
-                // DFS keeps the actual cheaper witness in the current State.
+            Entry::Occupied(mut slot) => {
+                let (prev, md) = slot.get();
+                if *md <= s.md && prev.iter().zip(paid).all(|(&a, b)| a <= b) {
+                    stats.merged += 1;
+                    return Ok(true);
+                }
+                // Incomparable witnesses are both explored. Keeping only the
+                // latest affects cache hits, never the set of feasible suffixes.
                 slot.insert(value);
                 stats.reopened += 1;
-            }
-            Entry::Occupied(_) => {
-                stats.merged += 1;
-                return Ok(true);
             }
             Entry::Vacant(slot) => {
                 // Limit memory spent on keys. Uncached states are still explored.

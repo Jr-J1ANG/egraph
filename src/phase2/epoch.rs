@@ -2,6 +2,9 @@ use super::*;
 use egg::prune;
 use std::{collections::BTreeSet, time::Duration};
 
+/// Soft limit for one candidate pool, independent of any process deadline.
+pub const DEFAULT_EXTRACT_MS: u64 = 5;
+
 #[derive(Debug)]
 pub struct Round {
     pub seed: Id,
@@ -138,7 +141,7 @@ fn try_commit(
 // exercises the same commit, rollback and coverage logic on exhaustive pools.
 #[derive(Clone, Copy)]
 enum Schedule {
-    Spread,
+    Spread(Duration),
     #[cfg(test)]
     Reference(usize, Option<usize>),
 }
@@ -153,7 +156,7 @@ impl Schedule {
     ) -> Result<(Graph, Vec<Id>, regions::Trace, String), String> {
         let neighbors = layout.neighbors(seed)?;
         match self {
-            Self::Spread => {
+            Self::Spread(_) => {
                 let (width, extra) = if reduced { (3, 0) } else { (4, 3) };
                 regions::expand(g, layout, neighbors.take(width).collect(), extra)
             }
@@ -189,16 +192,9 @@ impl Schedule {
         cost: f64,
     ) -> Result<Report, String> {
         match self {
-            Self::Spread => solve_with_reference(
-                g,
-                root,
-                prices,
-                d,
-                None,
-                Strategy::Both,
-                Some(Duration::from_millis(5)),
-                cost,
-            ),
+            Self::Spread(time) => {
+                solve_with_reference(g, root, prices, d, None, Strategy::Both, Some(time), cost)
+            }
             #[cfg(test)]
             Self::Reference(_, limit) => extract(g, root, prices, d, limit),
         }
@@ -231,10 +227,30 @@ pub(super) fn epoch(
 
 /// The observer sees the validated incumbent after every visit, including rollbacks.
 pub fn optimize(
+    graph: Graph,
+    root: Id,
+    prices: &CostTable,
+    d: usize,
+    observe: impl FnMut(usize, &Dag, &Round) -> Result<(), String>,
+) -> Result<Dag, String> {
+    optimize_with_limit(
+        graph,
+        root,
+        prices,
+        d,
+        Duration::from_millis(DEFAULT_EXTRACT_MS),
+        observe,
+    )
+}
+
+/// Apply a per-pool extraction limit. Saturation and the outer deadline are independent.
+/// Count `round.stats.truncated` over all observer calls, including rollbacks.
+pub fn optimize_with_limit(
     mut graph: Graph,
     mut root: Id,
     prices: &CostTable,
     d: usize,
+    time: Duration,
     mut observe: impl FnMut(usize, &Dag, &Round) -> Result<(), String>,
 ) -> Result<Dag, String> {
     let mut marks = iterate::Marks::default();
@@ -247,7 +263,7 @@ pub fn optimize(
             d,
             &mut marks,
             pass,
-            Schedule::Spread,
+            Schedule::Spread(time),
             |dag, r| observe(pass, dag, r),
         )?;
         if !step.improved || pass == PASSES {

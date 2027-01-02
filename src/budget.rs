@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
@@ -50,14 +50,9 @@ fn offer(
     Ok(())
 }
 
-fn report_visit(
-    stage: &str,
-    d: usize,
-    r: &egraph::phase2::Round,
-    split: bool,
-) -> Result<bool, String> {
+fn report_visit(stage: &str, d: usize, r: &egraph::phase2::Round) -> Result<bool, String> {
     let win = r.outcome == "committed";
-    if split {
+    {
         let mut out = io::stdout().lock();
         writeln!(
             out,
@@ -81,14 +76,14 @@ fn report_visit(
     }
     Ok(win)
 }
-pub(super) fn worker(mode: &str, ms: Option<u64>) -> Outcome {
+pub(super) fn worker(mode: &str, ms: Option<u64>, extract_ms: u64) -> Outcome {
     let clock = Instant::now();
     let split = ms.is_some();
     validate(mode, split)?;
     let parsed = ProgramDag::parse(&io::read_to_string(io::stdin())?)?;
     let src = parsed.to_dag()?;
     let limit = src.stats().md;
-    let prices = CostTable::analytical(TableConfig::new(16384, 1, limit), Analytical::default())?;
+    let prices = CostTable::eva(limit, Alignment::Copy)?;
     let mut incumbent = (f64::INFINITY, usize::MAX);
     offer(
         &Snapshot::new(&src, &prices, limit)?,
@@ -146,23 +141,30 @@ pub(super) fn worker(mode: &str, ms: Option<u64>) -> Outcome {
         }
         let mut active = 0;
         let mut stage = String::new();
-        egraph::phase2::optimize(graph.clone(), *root, &prices, d, |e, dag, r| {
-            if active != e {
-                active = e;
-                stage = format!("epoch{e}");
-                mark(&stage, d).map_err(|err| err.to_string())?;
-            }
-            if report_visit(&stage, d, r, split)? {
-                offer(
-                    &Snapshot::new(dag, &prices, d)?,
-                    &prices,
-                    &stage,
-                    d,
-                    &mut incumbent,
-                )?;
-            }
-            Ok(())
-        })?;
+        egraph::phase2::optimize_with_limit(
+            graph.clone(),
+            *root,
+            &prices,
+            d,
+            Duration::from_millis(extract_ms),
+            |e, dag, r| {
+                if active != e {
+                    active = e;
+                    stage = format!("epoch{e}");
+                    mark(&stage, d).map_err(|err| err.to_string())?;
+                }
+                if report_visit(&stage, d, r)? {
+                    offer(
+                        &Snapshot::new(dag, &prices, d)?,
+                        &prices,
+                        &stage,
+                        d,
+                        &mut incumbent,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
     }
     mark("done", limit)?;
     Ok(())
@@ -179,7 +181,7 @@ struct Event {
 enum Message {
     Stage(String, usize),
     Win(Event),
-    Visit(String),
+    Visit(String, bool),
 }
 
 // All notices start on new lines. The body counts bytes, including newlines.
@@ -197,7 +199,9 @@ fn receive(mut reader: impl BufRead, tx: mpsc::Sender<Message>) -> io::Result<()
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad worker frame");
         let tokens: Vec<_> = line.split_whitespace().collect();
         let msg = match tokens.as_slice() {
-            ["@visit", fields @ ..] if fields.len() == 15 => Message::Visit(fields.join(",")),
+            ["@visit", fields @ ..] if fields.len() == 15 => {
+                Message::Visit(fields.join(","), fields[5] == "1")
+            }
             ["@stage", stage, d] => {
                 Message::Stage(stage.to_string(), d.parse().map_err(|_| bad())?)
             }
@@ -225,7 +229,14 @@ fn receive(mut reader: impl BufRead, tx: mpsc::Sender<Message>) -> io::Result<()
     }
 }
 
-pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> Outcome {
+pub(super) fn run(
+    input: &str,
+    out: &str,
+    mode: &str,
+    ms: u64,
+    split: bool,
+    extract_ms: u64,
+) -> Outcome {
     let start = Instant::now();
     validate(mode, split)?;
     let budget = Duration::from_millis(ms);
@@ -233,7 +244,7 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
     let raw = fs::read_to_string(input)?;
     let src = ProgramDag::parse(&raw)?.to_dag()?;
     let limit = src.stats().md;
-    let prices = CostTable::analytical(TableConfig::new(16384, 1, limit), Analytical::default())?;
+    let prices = CostTable::eva(limit, Alignment::Copy)?;
     let a = src.analyze(&prices)?;
     let path = Path::new(out);
     fs::create_dir(path)?;
@@ -249,6 +260,7 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
     )];
     let mut stages = Vec::new();
     let mut visits = Vec::new();
+    let mut cuts = Cuts::default();
     let mut seeds = Vec::new();
 
     let mut pid = 0;
@@ -258,6 +270,8 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
         let mut child = Command::new(std::env::current_exe()?)
             .args(["--budget-worker", mode])
             .args(split.then(|| ms.to_string()))
+            .arg("--extract-ms")
+            .arg(extract_ms.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -284,7 +298,12 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
                         break;
                     }
                 }
-                Message::Visit(row) => visits.push((at, row)),
+                Message::Visit(row, truncated) => {
+                    cuts.record(truncated);
+                    if split {
+                        visits.push((at, row));
+                    }
+                }
                 Message::Win(e) if e.stage == "checkpoint" => seeds.push((at, e)),
                 Message::Win(e) => {
                     let prev = &wins.last().unwrap().1;
@@ -363,11 +382,11 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
     let mut summary = fs::File::create_new(path.join("summary.csv"))?;
     writeln!(
         summary,
-        "mode,budget_ms,cut_ns,worker_pid,complete,killed,last_stage,last_d,selected_ns,cleanup_ns,delivery_ns,late,cost,md,updates,source,d"
+        "mode,budget_ms,cut_ns,worker_pid,complete,killed,last_stage,last_d,selected_ns,cleanup_ns,delivery_ns,late,cost,md,updates,source,d,n,extract_ms,visits,truncated,truncation_rate"
     )?;
     writeln!(
         summary,
-        "{mode},{ms},{},{pid},{},{},{last_stage},{last_d},{},{cleanup},{},{},{},{},{},{},{}",
+        "{mode},{ms},{},{pid},{},{},{last_stage},{last_d},{},{cleanup},{},{},{},{},{},{},{},{},{extract_ms},{},{},{:.8}",
         cut.as_nanos(),
         u8::from(complete),
         u8::from(killed),
@@ -378,8 +397,13 @@ pub(super) fn run(input: &str, out: &str, mode: &str, ms: u64, split: bool) -> O
         win.md,
         wins.len() - 1,
         win.stage,
-        win.d
+        win.d,
+        degree(&prices, win.md),
+        cuts.visits,
+        cuts.truncated,
+        cuts.rate()
     )?;
+    cuts.print(extract_ms);
     Ok(())
 }
 

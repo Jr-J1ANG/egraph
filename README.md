@@ -9,7 +9,7 @@ Use a recent stable Rust toolchain with edition 2024 support. Place these three 
 ```text
 workspace/
   egg_local/       # modified egg with RunnerLocal and pruning support, b47c5d4
-  fhe_cost_model/  # analytical cost tables, a669eb6
+  fhe_cost_model/  # requires CostTable::eva and depth bands
   egraph/          # this repository
 ```
 
@@ -18,7 +18,8 @@ From `egraph/`, run the tests and optimize the included example.
 ```sh
 cargo test --release --locked
 cargo run --release --locked -- --optimize examples/input.txt result.txt
-cargo run --release --locked -- --score result.txt 16384
+cargo run --release --locked -- --score result.txt
+cargo run --release --locked -- --optimize examples/input.txt another.txt --extract-ms 20
 ```
 
 Use a new output path for each call. The program refuses to overwrite an existing result or audit directory. For the no-argument entry point, provide your own `dag.txt` in the current directory. The result is written to `opt_dags/best.txt`.
@@ -42,7 +43,15 @@ outputs = n3, n2, n3
 3. Propagate level requests backward from all output slots. Jointly choose one implementation per live class using memoization and a lower bound. A 5 ms soft limit applies to each extraction pool.
 4. Only accept a strictly cheaper feasible DAG after checking its output slots, price, depth and remaining seed coverage. Revisit affected regions, reducing the neighborhood following a cutoff. Stop on an empty or stalled pass, or after four passes.
 
-The search is bounded. The default analytical score uses N = 16384, one output limb and explicit alignment copies. Measure execution time and numerical error on the compiled backend separately.
+### Global depth and prices
+
+The default analytical profile uses one retained output limb and explicit alignment copies. The EVA 4096-slot, 48/12 profile predicts N=8192 for MD 0–2, 16384 for MD 3–6 and 32768 for MD 7 and up. The observed range is MD 1–10. Values outside it use the nearest band. The model library owns this mapping.
+
+Budget D is an upper bound. Each complete candidate pays for its entire graph at the degree implied by its **achieved global MD**. For example, at D=7 a depth-6 candidate uses N=16384, even though the budget allows N=32768. The lower bound uses the cheapest degree reachable by the pool. Memoization compares prefix costs at every possible degree. Measure actual parameters, execution time and numerical error on the backend separately.
+
+Append `--extract-ms MS` to any optimization command to set a nonnegative per-pool time limit. The default is 5 ms. Zero immediately cuts off extraction, leaving Phase 1 and saturation unchanged. The Rust library also exposes `phase2::optimize_with_limit`. The old `optimize` wrapper uses the default.
+
+Normal runs print budget_N, achieved N and cutoff counters per D, then whole-run totals. `truncation_rate` is the fraction of observed visits whose extractor set `truncated`, including interrupted searches that committed a valid result. Zero visits gives zero. In deadline modes, `summary.csv` includes n, extract_ms, visits, truncated and truncation_rate. These count completed visit reports received by the controller before the cutoff. A killed worker's unfinished visit is excluded.
 
 ## Other commands
 
@@ -51,7 +60,7 @@ Run these with the release binary, or after `cargo run --release --locked --`.
 | Arguments | Purpose |
 | --- | --- |
 | `--optimize-zero INPUT OUTPUT` | Use zero-copy alignment pricing. |
-| `--score INPUT [N]` | Price the explicit and shared graphs with copy alignment. |
+| `--score INPUT [N]` | Price the explicit and shared graphs at the predicted N. Supply N to force a fixed degree. |
 | `--budget INPUT NEW_DIR v6 MS` | Apply an external deadline in milliseconds. |
 | `--budget-split INPUT NEW_DIR v6 MS` | Reserve time for joint extraction by capping Phase 1 at a quarter of the worker budget and reducing saturation limits. |
 

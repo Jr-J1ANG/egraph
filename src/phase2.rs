@@ -20,7 +20,7 @@ mod memo;
 mod regions;
 #[cfg(test)]
 mod tests;
-pub use epoch::{Round, optimize};
+pub use epoch::{DEFAULT_EXTRACT_MS, Round, optimize, optimize_with_limit};
 #[cfg(test)]
 use epoch::{epoch, operation_ids};
 type Graph = EGraph<L, ()>;
@@ -396,6 +396,9 @@ fn search(
     if d > prices.config().max_depth {
         return Err("D exceeds price coverage".into());
     }
+    // D limits the available bands. A feasible leaf may still land in a
+    // lower band, in which case the entire graph is repriced there.
+    let prices = prices.for_depth(d);
     let mut progress = Progress {
         start,
         time,
@@ -409,7 +412,12 @@ fn search(
     };
     match strategy {
         #[cfg(test)]
-        Strategy::Beam(width) => beam::run(pool, prices, d, width, &mut progress)?,
+        Strategy::Beam(width) => {
+            if prices.bands(0).count() != 1 {
+                return Err("test-only beam requires fixed prices".into());
+            }
+            beam::run(pool, prices, d, width, &mut progress)?
+        }
         _ => dfs(pool, prices, d, strategy, &mut progress)?,
     }
     progress.stats.search_ns = start.elapsed().as_nanos();
@@ -425,8 +433,17 @@ fn dfs(
 ) -> Result<(), String> {
     let k = prices.config().max_depth;
     let n = pool.ids.len();
+    // Even the shallowest possible realization needs this depth. EVA row
+    // prices increase with N, so this band is safe for every partial bound.
+    let min_md = pool
+        .slots
+        .iter()
+        .map(|&i| pool.choices[i][0].depth)
+        .max()
+        .unwrap_or(0);
+    let floor_prices = prices.for_depth(min_md);
     let mut memo = if matches!(strategy, Strategy::Merge | Strategy::Both) {
-        Some(memo::Memo::new(n, prices, d)?)
+        Some(memo::Memo::new(n, prices, d, min_md)?)
     } else {
         None
     };
@@ -434,7 +451,7 @@ fn dfs(
         if memo.is_none() {
             memo::ensure_exact(n, prices, d)?;
         }
-        Some(bound::Floor::new(n, prices, d))
+        Some(bound::Floor::new(n, floor_prices, d))
     } else {
         None
     };
@@ -449,7 +466,7 @@ fn dfs(
         // feasible witness without paying for an estimate at every forced step.
         if let (Some(floor), Some((cost, w))) = (&mut bound, &p.winner) {
             p.stats.bound_checks += 1;
-            if floor.estimate(pool, prices, &s)? >= (*cost, w.md) {
+            if floor.estimate(pool, floor_prices, &s)? >= (*cost, w.md) {
                 p.stats.pruned += 1;
                 continue;
             }

@@ -1,9 +1,10 @@
 use egg::{EGraph, Id};
 use egraph::{dag::DagKey, dag_parser::ProgramDag, snapshot::Snapshot};
-use fhe_cost_model::{Analytical, CostTable, TableConfig};
+use fhe_cost_model::{Alignment, Analytical, CostTable, TableConfig};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
+use std::time::Duration;
 
 use local_scope_scheduler::{
     analyze_pruned_dag, choose_guided_scope, refill_unparticipated_guided,
@@ -117,53 +118,82 @@ fn run_phase1_md_checkpoints(
     Ok(checkpoints)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--score") {
-        let path = std::env::args()
-            .nth(2)
-            .ok_or("usage: egraph --score PATH [N]")?;
-        let n = std::env::args()
-            .nth(3)
-            .map(|v| v.parse::<usize>())
-            .transpose()?
-            .unwrap_or(16384);
-        let text = fs::read_to_string(&path)?;
-        let graph = dag_parser::ProgramDag::parse(&text)?.to_dag()?;
-        let md = graph.stats().md;
-        let prices = fhe_cost_model::CostTable::analytical(
-            fhe_cost_model::TableConfig::new(n, 1, md),
-            fhe_cost_model::Analytical::default(),
-        )?;
-        let raw = graph.analyze(&prices)?;
-        let norm = Snapshot::new(&graph, &prices, md)?;
-        println!("Analytical N={n}, output_limbs=1, alignment=Copy, eager rescale");
-        for (label, a) in [("explicit", &raw), ("shared", norm.analysis())] {
-            println!(
-                "{label}: MD={} cost={} {:?} mul={:?} switches={:?}",
-                a.md, a.cost, a.unit, a.mul, a.switches
-            );
-        }
-        return Ok(());
+#[derive(Default)]
+struct Cuts {
+    visits: usize,
+    truncated: usize,
+}
+impl Cuts {
+    fn record(&mut self, truncated: bool) {
+        self.visits += 1;
+        self.truncated += usize::from(truncated);
     }
+    fn rate(&self) -> f64 {
+        self.truncated as f64 / self.visits.max(1) as f64
+    }
+    fn print(&self, ms: u64) {
+        println!(
+            "extract_ms={ms} visits={} truncated={} truncation_rate={:.8}",
+            self.visits,
+            self.truncated,
+            self.rate()
+        );
+    }
+}
+
+fn degree(prices: &CostTable, md: usize) -> usize {
+    prices.for_depth(md).config().polynomial_degree
+}
+
+fn score(path: &str, n: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {
+    let graph = ProgramDag::parse(&fs::read_to_string(path)?)?.to_dag()?;
+    let md = graph.stats().md;
+    let prices = match n {
+        Some(n) => CostTable::analytical(TableConfig::new(n, 1, md), Analytical::default())?,
+        None => CostTable::eva(md, Alignment::Copy)?,
+    };
+    let raw = graph.analyze(&prices)?;
+    let norm = Snapshot::new(&graph, &prices, md)?;
+    println!(
+        "Analytical N={}, output_limbs=1, alignment=Copy, eager rescale",
+        degree(&prices, md)
+    );
+    for (label, a) in [("explicit", &raw), ("shared", norm.analysis())] {
+        println!(
+            "{label}: MD={} cost={} {:?} mul={:?} switches={:?}",
+            a.md, a.cost, a.unit, a.mul, a.switches
+        );
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (input, output, zero_copy) = match args.as_slice() {
-        [flag, src, dst, mode, ms] if flag=="--budget" || flag=="--budget-split" =>
-            return budget::run(src,dst,mode,ms.parse()?,flag=="--budget-split"),
+    match args.as_slice() {
+        [flag, path] if flag == "--score" => return score(path, None),
+        [flag, path, n] if flag == "--score" => return score(path, Some(n.parse()?)),
+        _ => {}
+    }
+    let (args, ms) = match args.as_slice() {
+        [head @ .., flag, ms] if flag == "--extract-ms" => (head, ms.parse::<u64>()?),
+        other => (other, egraph::phase2::DEFAULT_EXTRACT_MS),
+    };
+    let (input, output, alignment) = match args {
+        [flag, src, dst, mode, budget_ms] if flag=="--budget" || flag=="--budget-split" =>
+            return budget::run(src,dst,mode,budget_ms.parse()?,flag=="--budget-split",ms),
         [flag, mode] if flag=="--budget-worker" =>
-            return budget::worker(mode,None),
-        [flag,mode,ms] if flag=="--budget-worker" =>return budget::worker(mode,Some(ms.parse()?)),
-        [] => (INPUT_DAG_PATH, format!("{OUTPUT_DIR}/best.txt"), false),
-        [flag, src, dst] if matches!(flag.as_str(), "--optimize" | "--optimize-zero") => (src.as_str(), dst.clone(), flag=="--optimize-zero"),
-        _ => return Err("usage: egraph [(--budget | --budget-split) INPUT NEW_DIR MODE MS | --score INPUT [N] | (--optimize | --optimize-zero) INPUT OUTPUT]".into()),
+            return budget::worker(mode,None,ms),
+        [flag,mode,budget_ms] if flag=="--budget-worker" =>return budget::worker(mode,Some(budget_ms.parse()?),ms),
+        [] => (INPUT_DAG_PATH, format!("{OUTPUT_DIR}/best.txt"), Alignment::Copy),
+        [flag, src, dst] if flag == "--optimize" => (src.as_str(), dst.clone(), Alignment::Copy),
+        [flag, src, dst] if flag == "--optimize-zero" => (src.as_str(), dst.clone(), Alignment::ZeroCopy),
+        _ => return Err("usage: egraph --score INPUT [N] | [(--budget | --budget-split) INPUT NEW_DIR MODE MS | (--optimize | --optimize-zero) INPUT OUTPUT] [--extract-ms MS]".into()),
     };
     let parsed = ProgramDag::parse(&fs::read_to_string(input)?)?;
     let src = parsed.to_dag()?;
     let limit = src.stats().md;
-    let mut config = TableConfig::new(16384, 1, limit);
-    if zero_copy {
-        config.alignment = fhe_cost_model::Alignment::ZeroCopy;
-    }
-    let prices = CostTable::analytical(config, Analytical::default())?;
+    let prices = CostTable::eva(limit, alignment)?;
+    let mut total = Cuts::default();
     let mut best = Snapshot::new(&src, &prices, limit)?;
     let start = best.analysis().cost;
     let (graph, root) = parsed.to_egraph()?;
@@ -171,11 +201,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let min_md = *checkpoints.keys().next().unwrap();
     for d in min_md..=limit {
         let (_, (graph, root)) = checkpoints.range(..=d).next_back().unwrap();
-        let dag = egraph::phase2::optimize(graph.clone(), *root, &prices, d, |_, _, _| Ok(()))?;
+        let mut cuts = Cuts::default();
+        let dag = egraph::phase2::optimize_with_limit(
+            graph.clone(),
+            *root,
+            &prices,
+            d,
+            Duration::from_millis(ms),
+            |_, _, r| {
+                cuts.record(r.stats.truncated);
+                total.record(r.stats.truncated);
+                Ok(())
+            },
+        )?;
         let candidate = Snapshot::new(&dag, &prices, d)?;
         let a = candidate.analysis();
         let b = best.analysis();
-        println!("budget={d} MD={} cost={}", a.md, a.cost);
+        println!(
+            "budget={d} MD={} cost={} budget_N={} N={} visits={} truncated={} truncation_rate={:.8}",
+            a.md,
+            a.cost,
+            degree(&prices, d),
+            degree(&prices, a.md),
+            cuts.visits,
+            cuts.truncated,
+            cuts.rate()
+        );
         if (a.cost, a.md) < (b.cost, b.md) {
             best = candidate;
         }
@@ -186,7 +237,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::File::create_new(&output)?.write_all(text.as_bytes())?;
     let check = best.analysis();
-    println!("MD {limit} -> {} cost {start} -> {}", check.md, check.cost);
+    println!(
+        "MD {limit} -> {} cost {start} -> {} N {} -> {}",
+        check.md,
+        check.cost,
+        degree(&prices, limit),
+        degree(&prices, check.md)
+    );
+    total.print(ms);
     Ok(())
 }
 fn checked_text(best: &Snapshot, prices: &CostTable) -> Result<String, String> {

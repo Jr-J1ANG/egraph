@@ -33,7 +33,9 @@ impl Floor {
         prices: &CostTable,
         s: &State,
     ) -> Result<(f64, usize), String> {
-        let mut cost = prices.score(&s.mul, &s.align).map_err(|e| e.to_string())?;
+        let mut cost = prices
+            .score_fixed(&s.mul, &s.align)
+            .map_err(|e| e.to_string())?;
         let mut md = s.md;
         let d = self.align.len() - 1;
         self.forced[..s.next].fill(None);
